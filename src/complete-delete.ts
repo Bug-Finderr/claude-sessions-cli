@@ -34,7 +34,15 @@ import {
   writeFileSync,
 } from "fs"
 import { join } from "path"
-import { DatabaseSync } from "node:sqlite"
+import { createRequire } from "module"
+
+// Not a normal import: esbuild's builtin-module list predates node:sqlite,
+// so it rewrites `import ... from "node:sqlite"` into a bare "sqlite"
+// package import that crashes at startup. require() through createRequire
+// is opaque to the bundler and reaches the real builtin.
+const { DatabaseSync } = createRequire(import.meta.url)(
+  "node:sqlite",
+) as typeof import("node:sqlite")
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
