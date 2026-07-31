@@ -8,10 +8,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from "fs"
-import { basename, join, dirname } from "path"
-import { spawnSync, execSync } from "child_process"
+import { basename, join, dirname, isAbsolute } from "path"
+import { spawnSync } from "child_process"
 import { homedir } from "os"
 import { randomUUID } from "crypto"
 
@@ -128,8 +129,33 @@ const slugify = (name: string) =>
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
 
+// Move a file or directory to the OS trash. The external `trash` CLI does
+// not exist on stock Windows, so use the .NET recycle-bin API there; a
+// non-zero exit must throw so callers don't update UI state after a
+// failed deletion.
+const trashPath = (p: string) => {
+  if (process.platform === "win32") {
+    const method = statSync(p).isDirectory() ? "DeleteDirectory" : "DeleteFile"
+    const res = spawnSync(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::${method}($env:TRASH_TARGET, 'OnlyErrorDialogs', 'SendToRecycleBin')`,
+      ],
+      { env: { ...process.env, TRASH_TARGET: p } },
+    )
+    if (res.status !== 0)
+      throw new Error(`recycle failed: ${res.stderr?.toString().trim()}`)
+  } else {
+    const res = spawnSync("trash", [p])
+    if (res.status !== 0)
+      throw new Error(`trash failed: ${res.stderr?.toString().trim()}`)
+  }
+}
+
 const humanLabel = (dir: string) => {
-  const base = dir.split("/").pop() || dir
+  const base = dir.split(/[\\/]/).pop() || dir
   const words = base
     .replace(/^[._-]+/, "")
     .replace(/[-_]+/g, " ")
@@ -137,7 +163,7 @@ const humanLabel = (dir: string) => {
   return (words || base).replace(/\b\w/g, (c) => c.toUpperCase())
 }
 
-const kebabLabel = (dir: string) => dir.split("/").pop() || dir
+const kebabLabel = (dir: string) => dir.split(/[\\/]/).pop() || dir
 
 const windowed = <T,>(
   arr: T[],
@@ -428,7 +454,7 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
         reason: "ghost (directory deleted)",
         execute: () => {
           removeFromClaudeJson(cwd)
-          if (existsSync(projectDir)) execSync(`trash "${projectDir}"`)
+          if (existsSync(projectDir)) trashPath(projectDir)
         },
       })
       continue
@@ -453,7 +479,7 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
           reason: "no history",
           execute: () => {
             removeFromClaudeJson(cwd)
-            execSync(`trash "${projectDir}"`)
+            trashPath(projectDir)
           },
         })
     } catch {}
@@ -468,7 +494,7 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
           items.push({
             label: fullPath.replace(HOME, "~"),
             reason: "orphaned history",
-            execute: () => execSync(`trash "${fullPath}"`),
+            execute: () => trashPath(fullPath),
           })
         }
       }
@@ -478,21 +504,26 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
   return items
 }
 
-const deleteSession = (session: Session) => {
+const deleteSession = (session: Session): boolean => {
   if (session.sessionId) {
     const jsonlPath = join(
       session.claudeProjectDir,
       `${session.sessionId}.jsonl`,
     )
     try {
-      execSync(`trash "${jsonlPath}"`)
-    } catch {}
+      trashPath(jsonlPath)
+    } catch {
+      return !existsSync(jsonlPath)
+    }
   } else if (session.type === "chat") {
     try {
-      execSync(`trash "${session.dir}"`)
+      trashPath(session.dir)
       removeSessionLabel(session.dir)
-    } catch {}
+    } catch {
+      return !existsSync(session.dir)
+    }
   }
+  return true
 }
 
 const ensureClaudeJsonProject = (dir: string) => {
@@ -571,7 +602,7 @@ const moveSession = (
     mkdirSync(toDir, { recursive: true })
     mkdirSync(toProjectDir, { recursive: true })
     writeFileSync(destPath, rewritten)
-    execSync(`trash "${srcPath}"`)
+    trashPath(srcPath)
 
     ensureClaudeJsonProject(toDir)
 
@@ -582,7 +613,7 @@ const moveSession = (
       removeFromClaudeJson(fromDir)
       if (existsSync(fromProjectDir)) {
         try {
-          execSync(`trash "${fromProjectDir}"`)
+          trashPath(fromProjectDir)
         } catch {}
       }
     }
@@ -1114,7 +1145,15 @@ const App = () => {
           item?.kind === "session" && item.session.type === "chat"
             ? item.session.dir
             : null
-        if (dir) spawnSync("open", [dir])
+        if (dir) {
+          const opener =
+            process.platform === "win32"
+              ? "explorer"
+              : process.platform === "darwin"
+                ? "open"
+                : "xdg-open"
+          spawnSync(opener, [dir])
+        }
       }
       if (input === "m") {
         const item = displayItems[cursor]
@@ -1207,8 +1246,7 @@ const App = () => {
     (input, key) => {
       if (input === "y") {
         const item = displayItems[cursor]
-        if (item?.kind === "session") {
-          deleteSession(item.session)
+        if (item?.kind === "session" && deleteSession(item.session)) {
           setSessions((s) =>
             s!.filter(
               (x) =>
@@ -1234,7 +1272,7 @@ const App = () => {
         for (const s of deleteAllTarget.sessions) deleteSession(s)
         if (claudeProjectDir && existsSync(claudeProjectDir))
           try {
-            execSync(`trash "${claudeProjectDir}"`)
+            trashPath(claudeProjectDir)
           } catch {}
         removeFromClaudeJson(deleteAllTarget.dir)
         removeSessionLabel(deleteAllTarget.dir)
@@ -1700,7 +1738,7 @@ const App = () => {
                   goToMoveConfirm(join(browseDir, slug))
                 } else {
                   const toDir = trimmed.replace(/^~(?=$|\/)/, HOME)
-                  if (!toDir.startsWith("/")) {
+                  if (!isAbsolute(toDir)) {
                     setMode("move-dest")
                     return
                   }
@@ -2208,7 +2246,7 @@ if (process.argv[2] === "clean") {
           .some((f) => readFirstPrompt(join(claudeProjectDir, f)) !== "")
       if (!hasConversation) {
         try {
-          execSync(`trash "${dir}"`)
+          trashPath(dir)
         } catch {}
         removeSessionLabel(dir)
       }
