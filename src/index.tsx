@@ -2,7 +2,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react"
 import { render, Box, Text, useInput, useApp, useStdout } from "ink"
 import TextInput from "ink-text-input"
-import { readdir, stat } from "fs/promises"
 import {
   existsSync,
   mkdirSync,
@@ -10,22 +9,39 @@ import {
   readFileSync,
   writeFileSync,
 } from "fs"
-import { basename, join, dirname, isAbsolute } from "path"
+import { join, dirname, isAbsolute } from "path"
 import { spawnSync } from "child_process"
 import {
-  deleteSessionData,
   discoverSession,
-  findOrphanArtifacts,
   formatBytes,
   trashPath,
-  trashPaths,
   type Discovery,
 } from "./complete-delete"
-import { homedir } from "os"
+import {
+  CHATS_DIR,
+  CLAUDE_ENV,
+  CLAUDE_JSON,
+  CLAUDE_PROJECTS,
+  HOME,
+  analyzeSessionMove,
+  deleteSession,
+  deleteSessions,
+  findCleanItems,
+  kebabLabel,
+  loadSessions,
+  moveSession,
+  readFirstPrompt,
+  removeSessionLabel,
+  saveSessionLabel,
+  saveSessionTag,
+  sessionKey,
+  slugify,
+  toProjectDirName,
+  toggleSessionPin,
+  type CleanItem,
+  type Session,
+} from "./sessions"
 import { randomUUID } from "crypto"
-
-const HOME = homedir()
-const DEFAULT_CONFIG_DIR = join(HOME, ".claude")
 
 const KNOWN_FLAGS = new Set(["--no-banner"])
 
@@ -36,34 +52,6 @@ if (unknownFlag) {
   console.error(`Unknown option: ${unknownFlag}`)
   process.exit(1)
 }
-
-// Follows Claude Code's own CLAUDE_CONFIG_DIR, so whichever profile the caller
-// is in, we browse that profile's sessions. spawnSync inherits our env, so the
-// resumed session lands in the same profile too.
-const CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || DEFAULT_CONFIG_DIR
-const IS_DEFAULT_PROFILE = CONFIG_DIR === DEFAULT_CONFIG_DIR
-
-const CLAUDE_PROJECTS = join(CONFIG_DIR, "projects")
-// The default profile keeps its config at ~/.claude.json, NOT inside the config
-// dir — ~/.claude/.claude.json also exists but is an empty decoy. Every other
-// profile does keep it inside. Hence the split rather than one join().
-const CLAUDE_JSON = IS_DEFAULT_PROFILE
-  ? join(HOME, ".claude.json")
-  : join(CONFIG_DIR, ".claude.json")
-
-const CLAUDE_ENV = { configDir: CONFIG_DIR, claudeJsonPath: CLAUDE_JSON }
-
-// Our own state (chats, labels, pins, tags) is scoped per profile too, so one
-// profile's chats never surface in another's list.
-const PROFILE_SUFFIX = basename(CONFIG_DIR).replace(/^\.claude-?/, "")
-const CLAUDE_SESSIONS_DIR = join(
-  HOME,
-  PROFILE_SUFFIX ? `.claude-sessions-${PROFILE_SUFFIX}` : ".claude-sessions",
-)
-const CHATS_DIR = join(CLAUDE_SESSIONS_DIR, "chats")
-const SESSION_LABELS_FILE = join(CLAUDE_SESSIONS_DIR, "session-labels.json")
-const SESSION_PINS_FILE = join(CLAUDE_SESSIONS_DIR, "session-pins.json")
-const SESSION_TAGS_FILE = join(CLAUDE_SESSIONS_DIR, "session-tags.json")
 
 const ICON_CHAT = "󰭹"
 const ICON_CODE = ""
@@ -85,23 +73,6 @@ const TAB_ICON: Record<Tab, string> = {
 type Tab = "code" | "chat" | "schedule"
 type CodeFilter = "all" | "named"
 
-type Session = {
-  dir: string
-  label: string
-  title?: string
-  prompt?: string
-  path: string
-  type: "chat" | "code"
-  mtime: number
-  ago: string
-  claudeProjectDir: string
-  sessionId?: string
-  projectLabel?: string
-  hasClaudeMd?: boolean
-  pinned?: boolean
-  tag?: string
-}
-
 type DisplayItem =
   | { kind: "new" }
   | {
@@ -115,12 +86,6 @@ type DisplayItem =
   | { kind: "session"; session: Session }
   | { kind: "tag-header"; label: string; expanded: boolean; count: number }
 
-type CleanItem = {
-  label: string
-  reason: string
-  execute: () => void
-}
-
 let sessionPreload: Promise<Session[]> | null = null
 
 let pendingAction: {
@@ -130,25 +95,6 @@ let pendingAction: {
   name?: string
 } | null = null
 let savedState: { tab: Tab; cursor: number } = { tab: "code", cursor: 0 }
-
-const slugify = (name: string) =>
-  name
-    .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")
-
-const humanLabel = (dir: string) => {
-  const base = dir.split(/[\\/]/).pop() || dir
-  const words = base
-    .replace(/^[._-]+/, "")
-    .replace(/[-_]+/g, " ")
-    .trim()
-  return (words || base).replace(/\b\w/g, (c) => c.toUpperCase())
-}
-
-const kebabLabel = (dir: string) => dir.split(/[\\/]/).pop() || dir
 
 const windowed = <T,>(
   arr: T[],
@@ -160,491 +106,6 @@ const windowed = <T,>(
     Math.min(cursor - Math.floor(height / 2), Math.max(0, arr.length - height)),
   )
   return { start, items: arr.slice(start, start + height) }
-}
-
-const timeAgo = (mtime: number) => {
-  const diff = Date.now() / 1000 - mtime
-  const m = Math.floor(diff / 60)
-  const h = Math.floor(diff / 3600)
-  const d = Math.floor(diff / 86400)
-  if (m < 1) return "just now"
-  if (m < 60) return `${m}m`
-  if (h < 24) return `${h}h`
-  if (d === 1) return "yesterday"
-  if (d < 7) return `${d}d`
-  return new Date(mtime * 1000).toLocaleDateString("en-GB", {
-    day: "2-digit",
-    month: "short",
-  })
-}
-
-const removeFromClaudeJson = (dir: string) => {
-  try {
-    const json = JSON.parse(readFileSync(CLAUDE_JSON, "utf8"))
-    if (json.projects?.[dir]) {
-      delete json.projects[dir]
-      writeFileSync(CLAUDE_JSON, JSON.stringify(json, null, 2))
-    }
-  } catch {}
-}
-
-const toProjectDirName = (absPath: string) =>
-  absPath.replace(/[^a-zA-Z0-9]/g, "-")
-
-const normaliseSessionText = (value: string) =>
-  value
-    .trim()
-    .replace(/^#+\s+/, "")
-    .replace(/^[-*+]\s+(?:\[[ xX]\]\s*)?/, "")
-    .replace(/[*_`]+/g, "")
-    .replace(/\s+/g, " ")
-    .slice(0, 200)
-
-const readFirstPrompt = (filePath: string): string => {
-  try {
-    const content = readFileSync(filePath, "utf8")
-    const lines = content.split("\n")
-    let count = 0
-    for (const line of lines) {
-      if (!line.trim()) continue
-      if (++count > 200) break
-      try {
-        const obj = JSON.parse(line)
-        if (
-          obj.type === "user" &&
-          typeof obj.message?.content === "string" &&
-          !obj.message.content.startsWith("<") &&
-          !obj.message.content.includes("tool_use_id")
-        ) {
-          return normaliseSessionText(obj.message.content)
-        }
-      } catch {}
-    }
-  } catch {}
-  return ""
-}
-
-const readSessionTitle = (filePath: string): string => {
-  try {
-    const content = readFileSync(filePath, "utf8")
-    const lines = content.split("\n")
-    let title = ""
-    for (const line of lines) {
-      if (!line.trim()) continue
-      try {
-        const obj = JSON.parse(line)
-        if (obj.type !== "custom-title") continue
-        const value =
-          obj.customTitle ?? obj.sessionTitle ?? obj.title ?? obj.name
-        if (typeof value === "string" && value.trim()) {
-          title = normaliseSessionText(value)
-        }
-      } catch {}
-    }
-    return title
-  } catch {}
-  return ""
-}
-
-const buildSessionLabel = (
-  sessionTitle: string,
-  firstPrompt: string,
-  fallback: string,
-) => {
-  if (sessionTitle && firstPrompt && sessionTitle !== firstPrompt) {
-    return `${sessionTitle} — ${firstPrompt}`
-  }
-  return sessionTitle || firstPrompt || fallback
-}
-
-const loadSessionLabels = (): Record<string, string> => {
-  try {
-    return JSON.parse(readFileSync(SESSION_LABELS_FILE, "utf8"))
-  } catch {
-    return {}
-  }
-}
-
-const saveSessionLabel = (key: string, label: string) => {
-  const labels = loadSessionLabels()
-  labels[key] = label
-  writeFileSync(SESSION_LABELS_FILE, JSON.stringify(labels, null, 2))
-}
-
-const removeSessionLabel = (key: string) => {
-  const labels = loadSessionLabels()
-  if (!(key in labels)) return
-  delete labels[key]
-  writeFileSync(SESSION_LABELS_FILE, JSON.stringify(labels, null, 2))
-}
-
-const loadSessionPins = (): Set<string> => {
-  try {
-    return new Set(JSON.parse(readFileSync(SESSION_PINS_FILE, "utf8")))
-  } catch {
-    return new Set()
-  }
-}
-
-const toggleSessionPin = (dir: string) => {
-  const pins = loadSessionPins()
-  if (pins.has(dir)) pins.delete(dir)
-  else pins.add(dir)
-  writeFileSync(SESSION_PINS_FILE, JSON.stringify([...pins], null, 2))
-}
-
-const loadSessionTags = (): Record<string, string> => {
-  try {
-    return JSON.parse(readFileSync(SESSION_TAGS_FILE, "utf8"))
-  } catch {
-    return {}
-  }
-}
-
-const saveSessionTag = (dir: string, tag: string) => {
-  const tags = loadSessionTags()
-  if (tag.trim()) tags[dir] = tag.trim()
-  else delete tags[dir]
-  writeFileSync(SESSION_TAGS_FILE, JSON.stringify(tags, null, 2))
-}
-
-const loadSessions = async (): Promise<Session[]> => {
-  const sessions: Session[] = []
-
-  if (existsSync(CLAUDE_JSON)) {
-    try {
-      const projectPaths = Object.keys(
-        JSON.parse(readFileSync(CLAUDE_JSON, "utf8")).projects ?? {},
-      )
-      await Promise.all(
-        projectPaths.map(async (cwd) => {
-          try {
-            const claudeProjectDir = join(
-              CLAUDE_PROJECTS,
-              toProjectDirName(cwd),
-            )
-            if (!existsSync(claudeProjectDir)) return
-            const jsonlFiles = (await readdir(claudeProjectDir)).filter(
-              (f: string) => f.endsWith(".jsonl"),
-            )
-            if (!jsonlFiles.length) return
-            const shortPath = cwd.replace(HOME, "~")
-            const type =
-              cwd === HOME || cwd.startsWith(CHATS_DIR) ? "chat" : "code"
-            const projectLabel =
-              type === "chat" ? humanLabel(cwd) : kebabLabel(cwd)
-            await Promise.all(
-              jsonlFiles.map(async (f: string) => {
-                try {
-                  const jsonlPath = join(claudeProjectDir, f)
-                  const mtime = (await stat(jsonlPath)).mtimeMs / 1000
-                  const sessionId = f.replace(".jsonl", "")
-                  const firstPrompt =
-                    type === "code" ? readFirstPrompt(jsonlPath) : ""
-                  const title =
-                    type === "code" ? readSessionTitle(jsonlPath) : ""
-                  sessions.push({
-                    dir: cwd,
-                    label: buildSessionLabel(title, firstPrompt, projectLabel),
-                    title: title || undefined,
-                    prompt: firstPrompt || undefined,
-                    path: shortPath,
-                    type,
-                    mtime,
-                    ago: timeAgo(mtime),
-                    claudeProjectDir,
-                    sessionId,
-                    projectLabel,
-                    hasClaudeMd:
-                      type === "chat" && existsSync(join(cwd, "CLAUDE.md")),
-                  })
-                } catch {}
-              }),
-            )
-          } catch {}
-        }),
-      )
-    } catch {}
-  }
-
-  if (existsSync(CHATS_DIR)) {
-    try {
-      const existingDirs = new Set(sessions.map((s) => s.dir))
-      for (const dir of await readdir(CHATS_DIR)) {
-        try {
-          const fullPath = join(CHATS_DIR, dir)
-          const dirStat = await stat(fullPath)
-          if (!dirStat.isDirectory() || existingDirs.has(fullPath)) continue
-          const mtime = dirStat.mtimeMs / 1000
-          sessions.push({
-            dir: fullPath,
-            label: humanLabel(fullPath),
-            path: fullPath.replace(HOME, "~"),
-            type: "chat",
-            mtime,
-            ago: timeAgo(mtime),
-            claudeProjectDir: "",
-            projectLabel: humanLabel(fullPath),
-            hasClaudeMd: existsSync(join(fullPath, "CLAUDE.md")),
-          })
-        } catch {}
-      }
-    } catch {}
-  }
-
-  const labelOverrides = loadSessionLabels()
-  for (const s of sessions) {
-    const override =
-      (s.sessionId && labelOverrides[s.sessionId]) || labelOverrides[s.dir]
-    if (override) {
-      s.label = override
-      s.title = undefined
-      s.prompt = undefined
-    }
-  }
-
-  const pins = loadSessionPins()
-  const tagOverrides = loadSessionTags()
-  for (const s of sessions) {
-    if (s.type === "chat") {
-      s.pinned = pins.has(s.dir)
-      s.tag = tagOverrides[s.dir]
-    }
-  }
-
-  return sessions.sort((a, b) => b.mtime - a.mtime)
-}
-
-const findCleanItems = async (): Promise<CleanItem[]> => {
-  const items: CleanItem[] = []
-
-  if (!existsSync(CLAUDE_JSON)) return items
-
-  let projects: Record<string, unknown> = {}
-  try {
-    projects = JSON.parse(readFileSync(CLAUDE_JSON, "utf8")).projects ?? {}
-  } catch {
-    return items
-  }
-
-  const projectPaths = Object.keys(projects)
-
-  for (const cwd of projectPaths) {
-    const projectDir = join(CLAUDE_PROJECTS, toProjectDirName(cwd))
-    const shortCwd = cwd.replace(HOME, "~")
-
-    if (!existsSync(cwd)) {
-      items.push({
-        label: shortCwd,
-        reason: "ghost (directory deleted)",
-        execute: () => {
-          removeFromClaudeJson(cwd)
-          if (existsSync(projectDir)) trashPath(projectDir)
-        },
-      })
-      continue
-    }
-
-    if (!existsSync(projectDir)) {
-      items.push({
-        label: shortCwd,
-        reason: "no history",
-        execute: () => removeFromClaudeJson(cwd),
-      })
-      continue
-    }
-
-    try {
-      const jsonlFiles = (await readdir(projectDir)).filter((f: string) =>
-        f.endsWith(".jsonl"),
-      )
-      if (!jsonlFiles.length)
-        items.push({
-          label: shortCwd,
-          reason: "no history",
-          execute: () => {
-            removeFromClaudeJson(cwd)
-            trashPath(projectDir)
-          },
-        })
-    } catch {}
-  }
-
-  if (existsSync(CLAUDE_PROJECTS)) {
-    const knownDirNames = new Set(projectPaths.map(toProjectDirName))
-    try {
-      for (const dir of await readdir(CLAUDE_PROJECTS)) {
-        if (!knownDirNames.has(dir)) {
-          const fullPath = join(CLAUDE_PROJECTS, dir)
-          items.push({
-            label: fullPath.replace(HOME, "~"),
-            reason: "orphaned history",
-            execute: () => trashPath(fullPath),
-          })
-        }
-      }
-    } catch {}
-  }
-
-  // Session-keyed artifacts (checkpoints, tasks, jobs, ...) whose
-  // transcript no longer exists — leftovers from tools and cleanups that
-  // only ever removed the .jsonl. Aggregated per kind: a real config dir
-  // can hold hundreds of these, and one batched trash call per kind keeps
-  // both the list and the deletion time sane.
-  try {
-    const byKind = new Map<string, { paths: string[]; bytes: number }>()
-    for (const orphan of findOrphanArtifacts(CLAUDE_ENV)) {
-      const group = byKind.get(orphan.kind) ?? { paths: [], bytes: 0 }
-      group.paths.push(orphan.path)
-      group.bytes += orphan.bytes
-      byKind.set(orphan.kind, group)
-    }
-    for (const [kind, group] of byKind)
-      items.push({
-        label: `${group.paths.length} × ${kind} (${formatBytes(group.bytes)})`,
-        reason: "orphaned session artifacts",
-        execute: () => {
-          trashPaths(group.paths)
-        },
-      })
-  } catch {}
-
-  return items
-}
-
-type DeleteOutcome = "done" | "live" | "failed"
-
-const deleteSession = (session: Session): DeleteOutcome => {
-  if (session.sessionId) {
-    // Remove every artifact the session left under the config dir, not
-    // just the transcript — see complete-delete.ts for the full anatomy.
-    let outcome: DeleteOutcome
-    try {
-      outcome = deleteSessionData(session.sessionId, CLAUDE_ENV).status
-    } catch {
-      outcome = existsSync(
-        join(session.claudeProjectDir, `${session.sessionId}.jsonl`),
-      )
-        ? "failed"
-        : "done"
-    }
-    // chat sessions keep their prompt folder and label outside the config
-    // dir — without this they reappear (empty) on next launch
-    if (outcome === "done" && session.type === "chat") {
-      try {
-        trashPath(session.dir)
-      } catch {}
-      removeSessionLabel(session.dir)
-    }
-    return outcome
-  }
-  if (session.type === "chat") {
-    try {
-      trashPath(session.dir)
-      removeSessionLabel(session.dir)
-    } catch {
-      return existsSync(session.dir) ? "failed" : "done"
-    }
-  }
-  return "done"
-}
-
-const ensureClaudeJsonProject = (dir: string) => {
-  try {
-    const json = JSON.parse(readFileSync(CLAUDE_JSON, "utf8"))
-    if (!json.projects) json.projects = {}
-    if (!json.projects[dir]) {
-      json.projects[dir] = {}
-      writeFileSync(CLAUDE_JSON, JSON.stringify(json, null, 2))
-    }
-  } catch {}
-}
-
-const analyzeSessionMove = (
-  sessionId: string,
-  fromDir: string,
-): { lineCount: number; embeddedRefs: number } => {
-  try {
-    const srcPath = join(
-      CLAUDE_PROJECTS,
-      toProjectDirName(fromDir),
-      `${sessionId}.jsonl`,
-    )
-    const lines = readFileSync(srcPath, "utf8")
-      .split("\n")
-      .filter((l) => l.trim())
-    let embeddedRefs = 0
-    for (const line of lines) {
-      const occurrences = line.split(fromDir).length - 1
-      let cwd: unknown
-      try {
-        cwd = JSON.parse(line).cwd
-      } catch {}
-      embeddedRefs += Math.max(0, occurrences - (cwd === fromDir ? 1 : 0))
-    }
-    return { lineCount: lines.length, embeddedRefs }
-  } catch {
-    return { lineCount: 0, embeddedRefs: 0 }
-  }
-}
-
-const moveSession = (
-  sessionId: string,
-  fromDir: string,
-  toDir: string,
-): { ok: boolean; error?: string } => {
-  if (toDir === fromDir)
-    return { ok: false, error: "destination is the same as the source" }
-  try {
-    const fromProjectDir = join(CLAUDE_PROJECTS, toProjectDirName(fromDir))
-    const toProjectDir = join(CLAUDE_PROJECTS, toProjectDirName(toDir))
-    const srcPath = join(fromProjectDir, `${sessionId}.jsonl`)
-    const destPath = join(toProjectDir, `${sessionId}.jsonl`)
-    if (!existsSync(srcPath))
-      return { ok: false, error: "source session not found" }
-    if (existsSync(destPath))
-      return {
-        ok: false,
-        error: "a session with this id already exists at the destination",
-      }
-
-    const rewritten = readFileSync(srcPath, "utf8")
-      .split("\n")
-      .map((line) => {
-        if (!line.trim()) return line
-        try {
-          const obj = JSON.parse(line)
-          if (obj.cwd === fromDir) obj.cwd = toDir
-          return JSON.stringify(obj)
-        } catch {
-          return line
-        }
-      })
-      .join("\n")
-
-    mkdirSync(toDir, { recursive: true })
-    mkdirSync(toProjectDir, { recursive: true })
-    writeFileSync(destPath, rewritten)
-    trashPath(srcPath)
-
-    ensureClaudeJsonProject(toDir)
-
-    const remaining = existsSync(fromProjectDir)
-      ? readdirSync(fromProjectDir).filter((f) => f.endsWith(".jsonl"))
-      : []
-    if (!remaining.length) {
-      removeFromClaudeJson(fromDir)
-      if (existsSync(fromProjectDir)) {
-        try {
-          trashPath(fromProjectDir)
-        } catch {}
-      }
-    }
-
-    return { ok: true }
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) }
-  }
 }
 
 const buildDisplayItems = (
@@ -723,25 +184,36 @@ const buildDisplayItems = (
   return items
 }
 
-const contextHints = (item: DisplayItem | undefined): [string, string][] => {
+const contextHints = (
+  item: DisplayItem | undefined,
+  selectedCount: number,
+): [string, string][] => {
   const nav: [string, string][] = [
     ["↑↓", "nav"],
     ["←→", "tab"],
   ]
+  // with a selection, d always acts on it — whatever row the cursor is on
+  const del: [string, string][] = selectedCount
+    ? [
+        ["d", `delete ${selectedCount}`],
+        ["esc", "clear"],
+      ]
+    : []
   if (item?.kind === "new")
-    return [...nav, ["enter", "new chat"], ["/", "search"], ["q", "quit"]]
+    return [...nav, ["enter", "new chat"], ...del, ["/", "search"], ["q", "quit"]]
   if (item?.kind === "header")
     return [
       ...nav,
       ["enter", "open"],
       ["space", item.expanded ? "collapse" : "expand"],
-      ["d", "delete all"],
+      ...(selectedCount ? del : [["d", "delete all"] as [string, string]]),
       ["q", "quit"],
     ]
   if (item?.kind === "tag-header")
     return [
       ...nav,
       ["space", item.expanded ? "collapse" : "expand"],
+      ...del,
       ["q", "quit"],
     ]
   if (item?.kind === "session") {
@@ -749,7 +221,9 @@ const contextHints = (item: DisplayItem | undefined): [string, string][] => {
     const pairs: [string, string][] = [
       ...nav,
       ["enter", "open"],
-      ["d", "delete"],
+      ["space", "select"],
+      ["a", "select all"],
+      ...(selectedCount ? del : [["d", "delete"] as [string, string]]),
     ]
     if (s.type === "chat") {
       pairs.push(["p", s.pinned ? "unpin" : "pin"])
@@ -762,7 +236,7 @@ const contextHints = (item: DisplayItem | undefined): [string, string][] => {
     pairs.push(["q", "quit"])
     return pairs
   }
-  return [...nav, ["/", "search"], ["q", "quit"]]
+  return [...nav, ...del, ["/", "search"], ["q", "quit"]]
 }
 
 const Hint = ({ pairs }: { pairs: [string, string][] }) => (
@@ -943,7 +417,7 @@ const App = () => {
     | "rename"
     | "tag"
     | "confirm-delete"
-    | "confirm-delete-all"
+    | "confirm-delete-many"
     | "clean-confirm"
     | "preview-claude-md"
     | "move-dest"
@@ -955,11 +429,13 @@ const App = () => {
   const [renameValue, setRenameValue] = useState("")
   const [search, setSearch] = useState("")
   const [cleanItems, setCleanItems] = useState<CleanItem[] | null>(null)
-  const [deleteAllTarget, setDeleteAllTarget] = useState<{
-    dir: string
-    label: string
+  // one dialog for both flavours of batch delete: a project group (label
+  // set, via d on its header) or an ad-hoc multi-selection (no label)
+  const [deleteMany, setDeleteMany] = useState<{
+    label?: string
     sessions: Session[]
   } | null>(null)
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
   // discovery walks the disk — cache it per session so the confirm dialog
   // doesn't rescan on every repaint
@@ -1070,6 +546,19 @@ const App = () => {
   const moveCursor = (dir: 1 | -1) =>
     setCursor((c) => Math.max(0, Math.min(displayItems.length - 1, c + dir)))
 
+  // reload from disk and drop selection keys whose session no longer
+  // exists (moved away, cleaned up) — else the badge over-counts and d
+  // targets phantoms
+  const reloadSessions = () =>
+    loadSessions().then((next) => {
+      setSessions(next)
+      setSelectedKeys((prev) => {
+        const live = new Set(next.map(sessionKey))
+        const pruned = new Set([...prev].filter((k) => live.has(k)))
+        return pruned.size === prev.size ? prev : pruned
+      })
+    })
+
   const toggleExpand = (dir: string) =>
     setExpandedProjects((prev) => {
       if (prev.has(dir)) return new Set()
@@ -1091,7 +580,17 @@ const App = () => {
     setTab(next)
     setSearch("")
     setCodeFilter("all")
+    // a selection would be invisible on the other tab — drop it
+    setSelectedKeys(new Set())
   }
+
+  const toggleSelect = (key: string) =>
+    setSelectedKeys((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
 
   const doOpen = (session: Session) => {
     savedState = { tab, cursor }
@@ -1145,18 +644,42 @@ const App = () => {
         const item = displayItems[cursor]
         if (item?.kind === "header") toggleExpand(item.dir)
         if (item?.kind === "tag-header") toggleExpandTag(item.label)
+        if (item?.kind === "session") toggleSelect(sessionKey(item.session))
+      }
+      if (input === "a") {
+        // toggle every session row currently in view (search/filter applied)
+        const keys = displayItems.flatMap((i) =>
+          i.kind === "session" ? [sessionKey(i.session)] : [],
+        )
+        if (keys.length)
+          setSelectedKeys((prev) => {
+            const next = new Set(prev)
+            const allSelected = keys.every((k) => prev.has(k))
+            for (const k of keys)
+              if (allSelected) next.delete(k)
+              else next.add(k)
+            return next
+          })
       }
       if (input === "d") {
         const item = displayItems[cursor]
-        if (item?.kind === "session") setMode("confirm-delete")
-        if (item?.kind === "header") {
-          const groupSessions = sessions!.filter((s) => s.dir === item.dir)
-          setDeleteAllTarget({
-            dir: item.dir,
+        const targets = selectedKeys.size
+          ? sessions!.filter((s) => selectedKeys.has(sessionKey(s)))
+          : []
+        // every selected key gone stale (externally deleted) — drop the
+        // phantom selection instead of leaving d dead
+        if (selectedKeys.size && !targets.length) setSelectedKeys(new Set())
+        if (targets.length) {
+          setDeleteMany({ sessions: targets })
+          setMode("confirm-delete-many")
+        } else if (item?.kind === "session") {
+          setMode("confirm-delete")
+        } else if (item?.kind === "header") {
+          setDeleteMany({
             label: item.label,
-            sessions: groupSessions,
+            sessions: sessions!.filter((s) => s.dir === item.dir),
           })
-          setMode("confirm-delete-all")
+          setMode("confirm-delete-many")
         }
       }
       if (input === "r") {
@@ -1243,7 +766,11 @@ const App = () => {
           setMode("move-dest")
         }
       }
-      if (input === "q" || key.escape) exit()
+      if (input === "q") exit()
+      if (key.escape) {
+        if (selectedKeys.size) setSelectedKeys(new Set())
+        else exit()
+      }
     },
     { isActive: mode === "list" && !!sessions },
   )
@@ -1262,6 +789,11 @@ const App = () => {
         } else if (item.kind === "session") {
           doOpen(item.session)
         }
+      }
+      if (key.tab) {
+        // commit the filter and go back to list mode, where selection keys
+        // (space / a / d) work on the filtered rows
+        setMode("list")
       }
       if (key.escape) {
         setSearch("")
@@ -1291,6 +823,12 @@ const App = () => {
                 ),
             ),
           )
+          setSelectedKeys((prev) => {
+            if (!prev.has(sessionKey(item.session))) return prev
+            const next = new Set(prev)
+            next.delete(sessionKey(item.session))
+            return next
+          })
           setCursor((c) => Math.max(0, c - 1))
           setDeleteNotice(null)
           setMode("list")
@@ -1314,42 +852,36 @@ const App = () => {
 
   useInput(
     (input, key) => {
-      if (input === "y" && deleteAllTarget) {
-        const claudeProjectDir = deleteAllTarget.sessions[0]?.claudeProjectDir
-        const kept = deleteAllTarget.sessions.filter(
-          (s) => deleteSession(s) !== "done",
-        )
+      if (input === "y" && deleteMany) {
+        // deleteSessions also sweeps project dirs the batch fully emptied —
+        // a kept (live/failed) session keeps its dir and .claude.json entry
+        const { deleted, kept } = deleteSessions(deleteMany.sessions, sessions!)
+        const deletedKeys = new Set(deleted.map(sessionKey))
+        setSessions((s) => s!.filter((x) => !deletedKeys.has(sessionKey(x))))
+        setSelectedKeys((prev) => {
+          const next = new Set(prev)
+          for (const k of deletedKeys) next.delete(k)
+          return next
+        })
         if (kept.length === 0) {
-          // only safe to sweep the shared project dir when nothing was
-          // refused — it would still hold a live session's transcript
-          if (claudeProjectDir && existsSync(claudeProjectDir))
-            try {
-              trashPath(claudeProjectDir)
-            } catch {}
-          removeFromClaudeJson(deleteAllTarget.dir)
-          removeSessionLabel(deleteAllTarget.dir)
-          setSessions((s) => s!.filter((x) => x.dir !== deleteAllTarget.dir))
-          setCursor((c) => Math.max(0, c - 1))
-          setDeleteAllTarget(null)
+          setCursor(0)
+          setDeleteMany(null)
           setDeleteNotice(null)
           setMode("list")
         } else {
-          setSessions((s) =>
-            s!.filter((x) => x.dir !== deleteAllTarget.dir || kept.includes(x)),
-          )
-          setDeleteAllTarget({ ...deleteAllTarget, sessions: kept })
+          setDeleteMany({ ...deleteMany, sessions: kept })
           setDeleteNotice(
-            `${deleteAllTarget.sessions.length - kept.length} deleted, ${kept.length} kept (running or failed)`,
+            `${deleted.length} deleted, ${kept.length} kept (running or failed)`,
           )
         }
       }
       if (input === "n" || key.escape) {
-        setDeleteAllTarget(null)
+        setDeleteMany(null)
         setDeleteNotice(null)
         setMode("list")
       }
     },
-    { isActive: mode === "confirm-delete-all" },
+    { isActive: mode === "confirm-delete-many" },
   )
 
   useInput(
@@ -1439,7 +971,7 @@ const App = () => {
           moveToDir,
         )
         setMoveResult(result)
-        if (result.ok) loadSessions().then(setSessions)
+        if (result.ok) reloadSessions()
         setMode("move-done")
       }
       if (input === "n" || key.escape) setMode("move-dest")
@@ -1646,29 +1178,40 @@ const App = () => {
       )
     }
 
-    if (mode === "confirm-delete-all" && deleteAllTarget)
+    if (mode === "confirm-delete-many" && deleteMany) {
+      // budget: listHeight+2 content rows minus 5 dialog chrome rows and 1
+      // spare for the deleteNotice line — verified against Ink at 80×24
+      const shown = deleteMany.sessions.slice(0, Math.max(1, listHeight - 5))
+      const more = deleteMany.sessions.length - shown.length
+      const allCode = deleteMany.sessions.every((s) => s.type === "code")
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text>
-            Delete all{" "}
+            Delete{" "}
             <Text color="red" bold>
-              {deleteAllTarget.sessions.length}
+              {deleteMany.sessions.length}
             </Text>{" "}
-            sessions for{" "}
-            <Text color="red" bold>
-              {deleteAllTarget.label}
-            </Text>
+            {deleteMany.sessions.length === 1 ? "session" : "sessions"}
+            {deleteMany.label && (
+              <>
+                {" "}
+                for{" "}
+                <Text color="red" bold>
+                  {deleteMany.label}
+                </Text>
+              </>
+            )}
             ?
           </Text>
-          {deleteAllTarget.sessions[0]?.sessionId && (
-            <Text dimColor>
-              session history only — project folder is untouched
-            </Text>
-          )}
+          <Text dimColor>
+            {allCode
+              ? "session history only — project folders are untouched"
+              : "chat folders are removed — code project folders are untouched"}
+          </Text>
           {deleteNotice && <Text color="red">{deleteNotice}</Text>}
           <Box flexDirection="column" marginTop={1}>
-            {deleteAllTarget.sessions.map((s) => (
-              <Box key={s.sessionId ?? s.label} gap={1}>
+            {shown.map((s) => (
+              <Box key={sessionKey(s)} gap={1}>
                 <Text color="gray">·</Text>
                 <Box flexGrow={1} flexShrink={1} minWidth={0}>
                   <Text dimColor wrap="truncate-end">
@@ -1680,6 +1223,7 @@ const App = () => {
                 </Box>
               </Box>
             ))}
+            {more > 0 && <Text dimColor> … and {more} more</Text>}
           </Box>
           <Box marginTop={1}>
             <Hint
@@ -1691,6 +1235,7 @@ const App = () => {
           </Box>
         </Box>
       )
+    }
 
     if (mode === "preview-claude-md") {
       const visibleLines = previewContent.slice(
@@ -1916,7 +1461,7 @@ const App = () => {
                 item.execute()
               } catch {}
             setMode("list")
-            loadSessions().then(setSessions)
+            reloadSessions()
           }}
           onCancel={() => setMode("list")}
         />
@@ -1999,6 +1544,10 @@ const App = () => {
           }
           const s = item.session
           const indent = tab === "code" ? 6 : !s.pinned && s.tag ? 4 : 2
+          const picked = selectedKeys.has(sessionKey(s))
+          const marker = sel ? "›" : picked ? "✓" : s.type === "chat" ? " " : "·"
+          // keep the selection visible under the cursor via colour
+          const markerColor = picked ? "yellow" : sel ? "green" : "gray"
           return (
             <Box
               key={`${s.dir}-${s.sessionId ?? s.label}`}
@@ -2007,23 +1556,29 @@ const App = () => {
             >
               {s.type === "chat" ? (
                 <>
-                  <Text color={sel ? "green" : "gray"}>{sel ? "›" : " "}</Text>
+                  <Text color={markerColor}>{marker}</Text>
                   <Text color={sel ? SEL_COLOR : "magenta"}>{ICON_CHAT}</Text>
                 </>
               ) : (
-                <Text color={sel ? "green" : "gray"}>{sel ? "›" : "·"}</Text>
+                <Text color={markerColor}>{marker}</Text>
               )}
               <Box flexGrow={1} flexShrink={1} minWidth={0}>
                 {s.type === "code" && s.title && s.prompt ? (
                   <Text wrap="truncate-end">
-                    <Text color={sel ? SEL_COLOR : "cyan"} bold>
+                    <Text
+                      color={sel ? SEL_COLOR : picked ? "yellow" : "cyan"}
+                      bold
+                    >
                       {s.title}
                     </Text>
-                    <Text color={sel ? SEL_COLOR : "white"}> · {s.prompt}</Text>
+                    <Text color={sel ? SEL_COLOR : picked ? "yellow" : "white"}>
+                      {" "}
+                      · {s.prompt}
+                    </Text>
                   </Text>
                 ) : (
                   <Text
-                    color={sel ? SEL_COLOR : "white"}
+                    color={sel ? SEL_COLOR : picked ? "yellow" : "white"}
                     bold={s.type === "chat"}
                     wrap="truncate-end"
                   >
@@ -2053,15 +1608,26 @@ const App = () => {
         })}
         <Box marginTop={1} paddingX={2}>
           <Hint
-            pairs={[
-              ...contextHints(displayItems[cursor]),
-              ...(tab === "code"
-                ? ([["n", codeFilter === "named" ? "all" : "named"]] as [
-                    string,
-                    string,
-                  ][])
-                : []),
-            ]}
+            pairs={
+              // most list keys are inert while the search box has focus —
+              // only advertise the ones that actually work
+              isSearching
+                ? [
+                    ["↑↓", "nav"],
+                    ["enter", "open"],
+                    ["tab", "keep filter"],
+                    ["esc", "close search"],
+                  ]
+                : [
+                    ...contextHints(displayItems[cursor], selectedKeys.size),
+                    ...(tab === "code"
+                      ? ([["n", codeFilter === "named" ? "all" : "named"]] as [
+                          string,
+                          string,
+                        ][])
+                      : []),
+                  ]
+            }
           />
         </Box>
       </>
@@ -2104,6 +1670,9 @@ const App = () => {
         )}
         {tab === "code" && codeFilter === "named" && (
           <Text color={SEL_COLOR}>named</Text>
+        )}
+        {selectedKeys.size > 0 && (
+          <Text color="yellow">{selectedKeys.size} selected</Text>
         )}
       </Box>
       {renderContent()}
