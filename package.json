@@ -25,6 +25,7 @@
     "build:watch": "tsup --watch",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/complete-delete.test.ts",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

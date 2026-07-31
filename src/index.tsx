@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import React, { useState, useEffect, useMemo } from "react"
+import React, { useState, useEffect, useMemo, useRef } from "react"
 import { render, Box, Text, useInput, useApp, useStdout } from "ink"
 import TextInput from "ink-text-input"
 import { readdir, stat } from "fs/promises"
@@ -8,11 +8,19 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from "fs"
 import { basename, join, dirname, isAbsolute } from "path"
 import { spawnSync } from "child_process"
+import {
+  deleteSessionData,
+  discoverSession,
+  findOrphanArtifacts,
+  formatBytes,
+  trashPath,
+  trashPaths,
+  type Discovery,
+} from "./complete-delete"
 import { homedir } from "os"
 import { randomUUID } from "crypto"
 
@@ -42,6 +50,8 @@ const CLAUDE_PROJECTS = join(CONFIG_DIR, "projects")
 const CLAUDE_JSON = IS_DEFAULT_PROFILE
   ? join(HOME, ".claude.json")
   : join(CONFIG_DIR, ".claude.json")
+
+const CLAUDE_ENV = { configDir: CONFIG_DIR, claudeJsonPath: CLAUDE_JSON }
 
 // Our own state (chats, labels, pins, tags) is scoped per profile too, so one
 // profile's chats never surface in another's list.
@@ -128,31 +138,6 @@ const slugify = (name: string) =>
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
-
-// Move a file or directory to the OS trash. The external `trash` CLI does
-// not exist on stock Windows, so use the .NET recycle-bin API there; a
-// non-zero exit must throw so callers don't update UI state after a
-// failed deletion.
-const trashPath = (p: string) => {
-  if (process.platform === "win32") {
-    const method = statSync(p).isDirectory() ? "DeleteDirectory" : "DeleteFile"
-    const res = spawnSync(
-      "powershell",
-      [
-        "-NoProfile",
-        "-Command",
-        `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::${method}($env:TRASH_TARGET, 'OnlyErrorDialogs', 'SendToRecycleBin')`,
-      ],
-      { env: { ...process.env, TRASH_TARGET: p } },
-    )
-    if (res.status !== 0)
-      throw new Error(`recycle failed: ${res.stderr?.toString().trim()}`)
-  } else {
-    const res = spawnSync("trash", [p])
-    if (res.status !== 0)
-      throw new Error(`trash failed: ${res.stderr?.toString().trim()}`)
-  }
-}
 
 const humanLabel = (dir: string) => {
   const base = dir.split(/[\\/]/).pop() || dir
@@ -501,29 +486,67 @@ const findCleanItems = async (): Promise<CleanItem[]> => {
     } catch {}
   }
 
+  // Session-keyed artifacts (checkpoints, tasks, jobs, ...) whose
+  // transcript no longer exists — leftovers from tools and cleanups that
+  // only ever removed the .jsonl. Aggregated per kind: a real config dir
+  // can hold hundreds of these, and one batched trash call per kind keeps
+  // both the list and the deletion time sane.
+  try {
+    const byKind = new Map<string, { paths: string[]; bytes: number }>()
+    for (const orphan of findOrphanArtifacts(CLAUDE_ENV)) {
+      const group = byKind.get(orphan.kind) ?? { paths: [], bytes: 0 }
+      group.paths.push(orphan.path)
+      group.bytes += orphan.bytes
+      byKind.set(orphan.kind, group)
+    }
+    for (const [kind, group] of byKind)
+      items.push({
+        label: `${group.paths.length} × ${kind} (${formatBytes(group.bytes)})`,
+        reason: "orphaned session artifacts",
+        execute: () => {
+          trashPaths(group.paths)
+        },
+      })
+  } catch {}
+
   return items
 }
 
-const deleteSession = (session: Session): boolean => {
+type DeleteOutcome = "done" | "live" | "failed"
+
+const deleteSession = (session: Session): DeleteOutcome => {
   if (session.sessionId) {
-    const jsonlPath = join(
-      session.claudeProjectDir,
-      `${session.sessionId}.jsonl`,
-    )
+    // Remove every artifact the session left under the config dir, not
+    // just the transcript — see complete-delete.ts for the full anatomy.
+    let outcome: DeleteOutcome
     try {
-      trashPath(jsonlPath)
+      outcome = deleteSessionData(session.sessionId, CLAUDE_ENV).status
     } catch {
-      return !existsSync(jsonlPath)
+      outcome = existsSync(
+        join(session.claudeProjectDir, `${session.sessionId}.jsonl`),
+      )
+        ? "failed"
+        : "done"
     }
-  } else if (session.type === "chat") {
+    // chat sessions keep their prompt folder and label outside the config
+    // dir — without this they reappear (empty) on next launch
+    if (outcome === "done" && session.type === "chat") {
+      try {
+        trashPath(session.dir)
+      } catch {}
+      removeSessionLabel(session.dir)
+    }
+    return outcome
+  }
+  if (session.type === "chat") {
     try {
       trashPath(session.dir)
       removeSessionLabel(session.dir)
     } catch {
-      return !existsSync(session.dir)
+      return existsSync(session.dir) ? "failed" : "done"
     }
   }
-  return true
+  return "done"
 }
 
 const ensureClaudeJsonProject = (dir: string) => {
@@ -894,7 +917,10 @@ const CleanApp = () => {
     <CleanConfirm
       items={items}
       onConfirm={(selected) => {
-        for (const item of selected) item.execute()
+        for (const item of selected)
+          try {
+            item.execute()
+          } catch {}
         setDone(true)
         setTimeout(exit, 300)
       }}
@@ -934,6 +960,10 @@ const App = () => {
     label: string
     sessions: Session[]
   } | null>(null)
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
+  // discovery walks the disk — cache it per session so the confirm dialog
+  // doesn't rescan on every repaint
+  const discCache = useRef<{ id: string; disc: Discovery | null } | null>(null)
   const [previewContent, setPreviewContent] = useState<string[]>([])
   const [previewScroll, setPreviewScroll] = useState(0)
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(
@@ -1246,7 +1276,12 @@ const App = () => {
     (input, key) => {
       if (input === "y") {
         const item = displayItems[cursor]
-        if (item?.kind === "session" && deleteSession(item.session)) {
+        if (item?.kind !== "session") {
+          setMode("list")
+          return
+        }
+        const outcome = deleteSession(item.session)
+        if (outcome === "done") {
           setSessions((s) =>
             s!.filter(
               (x) =>
@@ -1257,10 +1292,22 @@ const App = () => {
             ),
           )
           setCursor((c) => Math.max(0, c - 1))
+          setDeleteNotice(null)
+          setMode("list")
+        } else {
+          // keep the dialog open so the refusal is visible
+          setDeleteNotice(
+            outcome === "live"
+              ? "not deleted: session is running — close it first"
+              : "not deleted: some artifacts could not be removed",
+          )
+          discCache.current = null
         }
+      }
+      if (input === "n" || key.escape) {
+        setDeleteNotice(null)
         setMode("list")
       }
-      if (input === "n" || key.escape) setMode("list")
     },
     { isActive: mode === "confirm-delete" },
   )
@@ -1269,20 +1316,36 @@ const App = () => {
     (input, key) => {
       if (input === "y" && deleteAllTarget) {
         const claudeProjectDir = deleteAllTarget.sessions[0]?.claudeProjectDir
-        for (const s of deleteAllTarget.sessions) deleteSession(s)
-        if (claudeProjectDir && existsSync(claudeProjectDir))
-          try {
-            trashPath(claudeProjectDir)
-          } catch {}
-        removeFromClaudeJson(deleteAllTarget.dir)
-        removeSessionLabel(deleteAllTarget.dir)
-        setSessions((s) => s!.filter((x) => x.dir !== deleteAllTarget.dir))
-        setCursor((c) => Math.max(0, c - 1))
-        setDeleteAllTarget(null)
-        setMode("list")
+        const kept = deleteAllTarget.sessions.filter(
+          (s) => deleteSession(s) !== "done",
+        )
+        if (kept.length === 0) {
+          // only safe to sweep the shared project dir when nothing was
+          // refused — it would still hold a live session's transcript
+          if (claudeProjectDir && existsSync(claudeProjectDir))
+            try {
+              trashPath(claudeProjectDir)
+            } catch {}
+          removeFromClaudeJson(deleteAllTarget.dir)
+          removeSessionLabel(deleteAllTarget.dir)
+          setSessions((s) => s!.filter((x) => x.dir !== deleteAllTarget.dir))
+          setCursor((c) => Math.max(0, c - 1))
+          setDeleteAllTarget(null)
+          setDeleteNotice(null)
+          setMode("list")
+        } else {
+          setSessions((s) =>
+            s!.filter((x) => x.dir !== deleteAllTarget.dir || kept.includes(x)),
+          )
+          setDeleteAllTarget({ ...deleteAllTarget, sessions: kept })
+          setDeleteNotice(
+            `${deleteAllTarget.sessions.length - kept.length} deleted, ${kept.length} kept (running or failed)`,
+          )
+        }
       }
       if (input === "n" || key.escape) {
         setDeleteAllTarget(null)
+        setDeleteNotice(null)
         setMode("list")
       }
     },
@@ -1533,6 +1596,21 @@ const App = () => {
     if (mode === "confirm-delete") {
       const item = displayItems[cursor]
       const session = item?.kind === "session" ? item.session : null
+      let disc: Discovery | null = null
+      if (session?.sessionId) {
+        if (discCache.current?.id !== session.sessionId)
+          discCache.current = {
+            id: session.sessionId,
+            disc: (() => {
+              try {
+                return discoverSession(session.sessionId, CLAUDE_ENV)
+              } catch {
+                return null
+              }
+            })(),
+          }
+        disc = discCache.current.disc
+      }
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text>
@@ -1543,6 +1621,19 @@ const App = () => {
             ?
           </Text>
           {session && <Text dimColor>{session.path}</Text>}
+          {disc && (
+            <Text dimColor>
+              {disc.artifacts.length} artifacts (
+              {formatBytes(disc.totalBytes)})
+              {disc.historyLines > 0 &&
+                ` · ${disc.historyLines} prompt history lines`}
+              {disc.usageDbRows > 0 && ` · ${disc.usageDbRows} usage rows`}
+            </Text>
+          )}
+          {disc?.live && (
+            <Text color="red">session is running — close it first</Text>
+          )}
+          {deleteNotice && <Text color="red">{deleteNotice}</Text>}
           <Box marginTop={1}>
             <Hint
               pairs={[
@@ -1574,6 +1665,7 @@ const App = () => {
               session history only — project folder is untouched
             </Text>
           )}
+          {deleteNotice && <Text color="red">{deleteNotice}</Text>}
           <Box flexDirection="column" marginTop={1}>
             {deleteAllTarget.sessions.map((s) => (
               <Box key={s.sessionId ?? s.label} gap={1}>
@@ -1819,7 +1911,10 @@ const App = () => {
         <CleanConfirm
           items={cleanItems}
           onConfirm={(selected) => {
-            for (const item of selected) item.execute()
+            for (const item of selected)
+              try {
+                item.execute()
+              } catch {}
             setMode("list")
             loadSessions().then(setSessions)
           }}
