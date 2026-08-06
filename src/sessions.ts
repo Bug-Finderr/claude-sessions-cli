@@ -121,15 +121,54 @@ export const timeAgo = (mtime: number) => {
 export const removeFromClaudeJson = (dir: string) => {
   try {
     const json = JSON.parse(readFileSync(CLAUDE_JSON, "utf8"))
-    if (json.projects?.[dir]) {
-      delete json.projects[dir]
-      writeFileSync(CLAUDE_JSON, JSON.stringify(json, null, 2))
-    }
+    if (!json.projects) return
+    // remove every spelling variant of the dir, not just the exact key
+    const key = projectCollisionKey(dir)
+    let changed = false
+    for (const k of Object.keys(json.projects))
+      if (projectCollisionKey(k) === key) {
+        delete json.projects[k]
+        changed = true
+      }
+    if (changed) writeFileSync(CLAUDE_JSON, JSON.stringify(json, null, 2))
   } catch {}
 }
 
 export const toProjectDirName = (absPath: string) =>
   absPath.replace(/[^a-zA-Z0-9]/g, "-")
+
+// Several spellings of one folder (D:/x, D:\x, d:/x) all collapse to the
+// same dir under projects/ — treat them as one project. Windows filesystems
+// compare case-insensitively; elsewhere the dir name is exact.
+const projectCollisionKey = (cwd: string) => {
+  const name = toProjectDirName(cwd)
+  return process.platform === "win32" ? name.toLowerCase() : name
+}
+
+// Splits .claude.json project keys into one canonical spelling per project
+// (the entry with the richest record — the one Claude Code actually uses)
+// and the redundant spelling variants tools left behind.
+export const canonicalProjects = (
+  projects: Record<string, unknown>,
+): { keep: string[]; drop: string[] } => {
+  const groups = new Map<string, string[]>()
+  for (const cwd of Object.keys(projects)) {
+    const key = projectCollisionKey(cwd)
+    const group = groups.get(key) ?? []
+    group.push(cwd)
+    groups.set(key, group)
+  }
+  const keep: string[] = []
+  const drop: string[] = []
+  const richness = (cwd: string) =>
+    Object.keys((projects[cwd] as object) ?? {}).length
+  for (const cwds of groups.values()) {
+    const best = cwds.reduce((a, b) => (richness(b) > richness(a) ? b : a))
+    keep.push(best)
+    for (const cwd of cwds) if (cwd !== best) drop.push(cwd)
+  }
+  return { keep, drop }
+}
 
 const normaliseSessionText = (value: string) =>
   value
@@ -253,9 +292,11 @@ export const loadSessions = async (): Promise<Session[]> => {
 
   if (existsSync(CLAUDE_JSON)) {
     try {
-      const projectPaths = Object.keys(
+      // spelling variants of one folder share a projects/ dir — loading
+      // each variant would list the same transcripts twice
+      const projectPaths = canonicalProjects(
         JSON.parse(readFileSync(CLAUDE_JSON, "utf8")).projects ?? {},
-      )
+      ).keep
       await Promise.all(
         projectPaths.map(async (cwd) => {
           try {
@@ -367,7 +408,20 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
     return items
   }
 
-  const projectPaths = Object.keys(projects)
+  const { keep: projectPaths, drop } = canonicalProjects(projects)
+
+  // redundant spelling variants of a project (D:\x next to D:/x) — junk
+  // entries some tool wrote; the canonical one keeps all the real config
+  for (const cwd of drop)
+    items.push({
+      label: cwd.replace(HOME, "~"),
+      reason: "duplicate project entry",
+      execute: () => {
+        const json = JSON.parse(readFileSync(CLAUDE_JSON, "utf8"))
+        delete json.projects?.[cwd]
+        writeFileSync(CLAUDE_JSON, JSON.stringify(json, null, 2))
+      },
+    })
 
   for (const cwd of projectPaths) {
     const projectDir = join(CLAUDE_PROJECTS, toProjectDirName(cwd))
@@ -411,10 +465,16 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
   }
 
   if (existsSync(CLAUDE_PROJECTS)) {
-    const knownDirNames = new Set(projectPaths.map(toProjectDirName))
+    // compare like the filesystem does — a dir created by a lowercase
+    // spelling variant must not read as orphaned history
+    const norm = (name: string) =>
+      process.platform === "win32" ? name.toLowerCase() : name
+    const knownDirNames = new Set(
+      Object.keys(projects).map((c) => norm(toProjectDirName(c))),
+    )
     try {
       for (const dir of await readdir(CLAUDE_PROJECTS)) {
-        if (!knownDirNames.has(dir)) {
+        if (!knownDirNames.has(norm(dir))) {
           const fullPath = join(CLAUDE_PROJECTS, dir)
           items.push({
             label: fullPath.replace(HOME, "~"),
@@ -561,7 +621,13 @@ const ensureClaudeJsonProject = (dir: string) => {
   try {
     const json = JSON.parse(readFileSync(CLAUDE_JSON, "utf8"))
     if (!json.projects) json.projects = {}
-    if (!json.projects[dir]) {
+    // an entry may already exist under another spelling of the same
+    // folder — adding ours would create a duplicate project
+    const key = projectCollisionKey(dir)
+    const exists = Object.keys(json.projects).some(
+      (k) => projectCollisionKey(k) === key,
+    )
+    if (!exists) {
       json.projects[dir] = {}
       writeFileSync(CLAUDE_JSON, JSON.stringify(json, null, 2))
     }

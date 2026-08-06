@@ -310,6 +310,7 @@ const CleanConfirm = ({
     "ghost (directory deleted)": "red",
     "no history": "yellow",
     "orphaned history": "magenta",
+    "duplicate project entry": "cyan",
   }
 
   const countByReason = items.reduce<Record<string, number>>((acc, item) => {
