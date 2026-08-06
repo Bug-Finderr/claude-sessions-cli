@@ -72,7 +72,7 @@ export type CleanItem = {
   execute: () => void
 }
 
-export type DeleteOutcome = "done" | "live" | "failed"
+export type DeleteOutcome = "done" | "live-marker" | "live-recent" | "failed"
 
 // value-based identity — survives list reloads that recreate Session objects
 export const sessionKey = (s: Session) => `${s.dir}\u0000${s.sessionId ?? ""}`
@@ -452,13 +452,22 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
   return items
 }
 
-export const deleteSession = (session: Session): DeleteOutcome => {
+export const deleteSession = (
+  session: Session,
+  force = false,
+): DeleteOutcome => {
   if (session.sessionId) {
     // Remove every artifact the session left under the config dir, not
     // just the transcript — see complete-delete.ts for the full anatomy.
     let outcome: DeleteOutcome
     try {
-      outcome = deleteSessionData(session.sessionId, CLAUDE_ENV).status
+      const res = deleteSessionData(session.sessionId, CLAUDE_ENV, trashPaths, force)
+      outcome =
+        res.status === "live"
+          ? res.liveKind === "marker"
+            ? "live-marker"
+            : "live-recent"
+          : res.status
     } catch {
       outcome = existsSync(
         join(session.claudeProjectDir, `${session.sessionId}.jsonl`),
@@ -510,10 +519,19 @@ export const fullySweptDirs = (
 export const deleteSessions = (
   targets: Session[],
   all: Session[],
-): { deleted: Session[]; kept: Session[] } => {
-  const kept = targets.filter((s) => deleteSession(s) !== "done")
-  const keptSet = new Set(kept)
-  const deleted = targets.filter((s) => !keptSet.has(s))
+  force = false,
+): { deleted: Session[]; kept: Session[]; keptRecent: number } => {
+  const deleted: Session[] = []
+  const kept: Session[] = []
+  let keptRecent = 0
+  for (const s of targets) {
+    const outcome = deleteSession(s, force)
+    if (outcome === "done") deleted.push(s)
+    else {
+      kept.push(s)
+      if (outcome === "live-recent") keptRecent++
+    }
+  }
   for (const dir of fullySweptDirs(deleted, all)) {
     const claudeProjectDir = deleted.find(
       (s) => s.dir === dir,
@@ -536,7 +554,7 @@ export const deleteSessions = (
     removeFromClaudeJson(dir)
     removeSessionLabel(dir)
   }
-  return { deleted, kept }
+  return { deleted, kept, keptRecent }
 }
 
 const ensureClaudeJsonProject = (dir: string) => {

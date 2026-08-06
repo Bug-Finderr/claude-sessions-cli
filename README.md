@@ -33,7 +33,7 @@
 
 - **Complete deletion** — removes every artifact a session leaves under the Claude config dir (transcript + sidecar dirs, checkpoints, tasks, jobs, session-env, image-cache, security warnings, debug logs), plus its lines in `history.jsonl`, its entries in `.claude.json`, and its rows in `usage.db`.
 - **Delete preview** — the confirm dialog shows artifact count, size on disk, prompt-history lines, and usage rows before you say yes.
-- **Live-session guard** — refuses to delete a session that is still running (PID markers + recent-activity check), and tells you instead of silently skipping.
+- **Live-session guard** — refuses to delete a session that is still running (PID markers + recent-activity check), and tells you instead of silently skipping. A session that merely *looks* recent (e.g. you just exited it) can be force-deleted with a second `y`; a session with a live process never can.
 - **Multi-select** — `space` selects sessions, `a` selects everything in view, `d` deletes the batch; project dirs emptied by the batch are swept too.
 - **Orphan sweep** — Clean mode also finds session artifacts whose transcript is already gone and recycles them in one batch.
 - **Windows support** — recycle-bin deletion via PowerShell, correct path splitting, Explorer reveal.

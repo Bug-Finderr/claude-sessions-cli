@@ -116,10 +116,16 @@ export type Discovery = {
   claudeJsonRefs: number
   usageDbRows: number
   live: boolean
+  // "marker": a running process owns it — hard block. "recent": only the
+  // activity heuristic fired, which can't tell "running" from "exited
+  // seconds ago" — deletable with force.
+  liveKind?: "marker" | "recent"
 }
 
 export type DeleteResult = {
   status: "done" | "live" | "failed"
+  // set on a "live" refusal: which guard fired, freshly evaluated
+  liveKind?: "marker" | "recent"
   removed: string[]
   failed: string[]
   historyLinesRemoved: number
@@ -343,9 +349,11 @@ export const discoverSession = (
       if (artifactName.test(entry)) add(join(dir, top, entry), `other (${top})`)
   }
 
-  const live =
-    markerLiveIds(dir).has(sessionId) ||
-    artifacts.some((a) => a.newestMs > now - RECENT_ACTIVITY_MS)
+  const liveKind = markerLiveIds(dir).has(sessionId)
+    ? ("marker" as const)
+    : artifacts.some((a) => a.newestMs > now - RECENT_ACTIVITY_MS)
+      ? ("recent" as const)
+      : undefined
 
   return {
     artifacts,
@@ -353,7 +361,8 @@ export const discoverSession = (
     historyLines: countHistoryLines(env, sessionId),
     claudeJsonRefs: claudeJsonRefCount(env, sessionId),
     usageDbRows: usageDbRowCount(env, sessionId),
-    live,
+    live: liveKind !== undefined,
+    liveKind,
   }
 }
 
@@ -444,11 +453,15 @@ export const deleteSessionData = (
   sessionId: string,
   env: ClaudeEnv,
   remove: (paths: string[]) => string[] = trashPaths,
+  // force overrides the recent-activity heuristic (a session exited moments
+  // ago looks identical to a running one) but never a live PID marker
+  force = false,
 ): DeleteResult => {
   const disc = discoverSession(sessionId, env)
-  if (disc.live)
+  if (disc.liveKind === "marker" || (disc.liveKind === "recent" && !force))
     return {
       status: "live",
+      liveKind: disc.liveKind,
       removed: [],
       failed: [],
       historyLinesRemoved: 0,

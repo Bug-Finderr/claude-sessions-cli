@@ -435,8 +435,14 @@ const App = () => {
     label?: string
     sessions: Session[]
   } | null>(null)
+  // captured when the dialog opens — a list reload resolving mid-dialog
+  // must not shift which session y acts on
+  const [deleteOne, setDeleteOne] = useState<Session | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set())
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null)
+  // armed by a "recently active" refusal — the next y force-deletes.
+  // force never bypasses a live PID marker, only the mtime heuristic.
+  const [forceArmed, setForceArmed] = useState(false)
   // discovery walks the disk — cache it per session so the confirm dialog
   // doesn't rescan on every repaint
   const discCache = useRef<{ id: string; disc: Discovery | null } | null>(null)
@@ -662,6 +668,9 @@ const App = () => {
           })
       }
       if (input === "d") {
+        setForceArmed(false)
+        // never reuse discovery from a previous dialog — liveness changes
+        discCache.current = null
         const item = displayItems[cursor]
         const targets = selectedKeys.size
           ? sessions!.filter((s) => selectedKeys.has(sessionKey(s)))
@@ -673,6 +682,7 @@ const App = () => {
           setDeleteMany({ sessions: targets })
           setMode("confirm-delete-many")
         } else if (item?.kind === "session") {
+          setDeleteOne(item.session)
           setMode("confirm-delete")
         } else if (item?.kind === "header") {
           setDeleteMany({
@@ -807,43 +817,51 @@ const App = () => {
   useInput(
     (input, key) => {
       if (input === "y") {
-        const item = displayItems[cursor]
-        if (item?.kind !== "session") {
+        const target = deleteOne
+        if (!target) {
           setMode("list")
           return
         }
-        const outcome = deleteSession(item.session)
+        const outcome = deleteSession(target, forceArmed)
         if (outcome === "done") {
           setSessions((s) =>
             s!.filter(
               (x) =>
-                !(
-                  x.dir === item.session.dir &&
-                  x.sessionId === item.session.sessionId
-                ),
+                !(x.dir === target.dir && x.sessionId === target.sessionId),
             ),
           )
           setSelectedKeys((prev) => {
-            if (!prev.has(sessionKey(item.session))) return prev
+            if (!prev.has(sessionKey(target))) return prev
             const next = new Set(prev)
-            next.delete(sessionKey(item.session))
+            next.delete(sessionKey(target))
             return next
           })
           setCursor((c) => Math.max(0, c - 1))
           setDeleteNotice(null)
+          setForceArmed(false)
+          setDeleteOne(null)
           setMode("list")
         } else {
-          // keep the dialog open so the refusal is visible
-          setDeleteNotice(
-            outcome === "live"
-              ? "not deleted: session is running — close it first"
-              : "not deleted: some artifacts could not be removed",
-          )
+          // keep the dialog open so the refusal is visible; the outcome
+          // carries the freshly-evaluated guard, not the render-time cache
+          if (outcome === "live-recent") {
+            setForceArmed(true)
+            setDeleteNotice("recently active — press y again to delete anyway")
+          } else {
+            setForceArmed(false)
+            setDeleteNotice(
+              outcome === "live-marker"
+                ? "not deleted: session is running — close it first"
+                : "not deleted: some artifacts could not be removed",
+            )
+          }
           discCache.current = null
         }
       }
       if (input === "n" || key.escape) {
         setDeleteNotice(null)
+        setForceArmed(false)
+        setDeleteOne(null)
         setMode("list")
       }
     },
@@ -855,7 +873,11 @@ const App = () => {
       if (input === "y" && deleteMany) {
         // deleteSessions also sweeps project dirs the batch fully emptied —
         // a kept (live/failed) session keeps its dir and .claude.json entry
-        const { deleted, kept } = deleteSessions(deleteMany.sessions, sessions!)
+        const { deleted, kept, keptRecent } = deleteSessions(
+          deleteMany.sessions,
+          sessions!,
+          forceArmed,
+        )
         const deletedKeys = new Set(deleted.map(sessionKey))
         setSessions((s) => s!.filter((x) => !deletedKeys.has(sessionKey(x))))
         setSelectedKeys((prev) => {
@@ -867,17 +889,24 @@ const App = () => {
           setCursor(0)
           setDeleteMany(null)
           setDeleteNotice(null)
+          setForceArmed(false)
           setMode("list")
         } else {
           setDeleteMany({ ...deleteMany, sessions: kept })
+          // only promise a force retry when it would actually free something
           setDeleteNotice(
-            `${deleted.length} deleted, ${kept.length} kept (running or failed)`,
+            `${deleted.length} deleted, ${kept.length} kept (running or failed)` +
+              (keptRecent > 0 && !forceArmed
+                ? " — y again deletes recently-active ones too"
+                : ""),
           )
+          setForceArmed(keptRecent > 0)
         }
       }
       if (input === "n" || key.escape) {
         setDeleteMany(null)
         setDeleteNotice(null)
+        setForceArmed(false)
         setMode("list")
       }
     },
@@ -1126,8 +1155,7 @@ const App = () => {
     }
 
     if (mode === "confirm-delete") {
-      const item = displayItems[cursor]
-      const session = item?.kind === "session" ? item.session : null
+      const session = deleteOne
       let disc: Discovery | null = null
       if (session?.sessionId) {
         if (discCache.current?.id !== session.sessionId)
@@ -1162,8 +1190,11 @@ const App = () => {
               {disc.usageDbRows > 0 && ` · ${disc.usageDbRows} usage rows`}
             </Text>
           )}
-          {disc?.live && (
+          {disc?.liveKind === "marker" && (
             <Text color="red">session is running — close it first</Text>
+          )}
+          {disc?.liveKind === "recent" && !deleteNotice && (
+            <Text color="yellow">recently active — may still be open</Text>
           )}
           {deleteNotice && <Text color="red">{deleteNotice}</Text>}
           <Box marginTop={1}>

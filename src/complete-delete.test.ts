@@ -267,6 +267,36 @@ test("recent file activity counts as live even without a marker", () => {
   rm(env.configDir)
 })
 
+test("force deletes a recently-active session without a marker", () => {
+  const env = makeFixture()
+  // the heuristic can't tell "running" from "exited seconds ago" — an
+  // explicit force must win
+  writeFileSync(
+    join(env.configDir, `projects/proj1/${A}.jsonl`),
+    `{"sessionId":"${A}"}\n`,
+  )
+  assert.equal(discoverSession(A, env).liveKind, "recent")
+  assert.equal(deleteSessionData(A, env, rmAll).status, "live")
+  assert.equal(deleteSessionData(A, env, rmAll, true).status, "done")
+  rm(env.configDir)
+})
+
+test("force never bypasses a live PID marker", () => {
+  const env = makeFixture()
+  mkdirSync(join(env.configDir, "sessions"), { recursive: true })
+  writeFileSync(
+    join(env.configDir, "sessions", "123.json"),
+    JSON.stringify({ pid: process.pid, sessionId: A }),
+  )
+  assert.equal(discoverSession(A, env).liveKind, "marker")
+  assert.equal(deleteSessionData(A, env, rmAll, true).status, "live")
+  assert.equal(
+    existsSync(join(env.configDir, `projects/proj1/${A}.jsonl`)),
+    true,
+  )
+  rm(env.configDir)
+})
+
 test("shared files stay untouched when artifact deletion fails", () => {
   const env = makeFixture()
   // a remove that deletes nothing (e.g. no trash CLI installed)
