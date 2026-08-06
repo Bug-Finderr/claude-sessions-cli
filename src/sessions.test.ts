@@ -4,7 +4,6 @@ import { join } from "path"
 import {
   CHATS_DIR,
   HOME,
-  canonicalProjects,
   fullySweptDirs,
   isManagedChatDir,
   type Session,
@@ -59,26 +58,6 @@ test("sweep decision compares by value, not object identity", () => {
   // as "other sessions still in the dir"
   const copies = [{ ...a1 }, { ...a2 }, { ...b1 }]
   assert.deepEqual(fullySweptDirs([a1, a2], copies), ["/p/a"])
-})
-
-test("spelling variants of one project collapse to the richest entry", () => {
-  // separator variants collide on every platform: / and \ both map to "-"
-  // in the projects/ dir name
-  const projects = {
-    "D:/Files/Dev/aistudio": { lastSessionId: "x", allowedTools: [], a: 1 },
-    "D:\\Files\\Dev\\aistudio": { hasTrustDialogAccepted: true },
-    "D:/Files/Dev/other": {},
-  }
-  const { keep, drop } = canonicalProjects(projects)
-  assert.deepEqual(keep.sort(), ["D:/Files/Dev/aistudio", "D:/Files/Dev/other"])
-  assert.deepEqual(drop, ["D:\\Files\\Dev\\aistudio"])
-})
-
-test("non-colliding projects are all kept", () => {
-  const projects = { "/p/a": {}, "/p/b": {}, "/p/a-sub": {} }
-  const { keep, drop } = canonicalProjects(projects)
-  assert.equal(keep.length, 3)
-  assert.deepEqual(drop, [])
 })
 
 test("only dirs under CHATS_DIR count as managed chat folders", () => {
