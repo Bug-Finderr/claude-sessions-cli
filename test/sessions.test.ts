@@ -77,5 +77,6 @@ test("only dirs under CHATS_DIR count as managed chat folders", () => {
   // trashed as a chat folder
   assert.equal(isManagedChatDir(HOME), false)
   assert.equal(isManagedChatDir(CHATS_DIR), false)
+  assert.equal(isManagedChatDir(`${CHATS_DIR}/../../work`), false)
   assert.equal(isManagedChatDir(resolve(`${CHATS_DIR}-evil`)), false)
 })

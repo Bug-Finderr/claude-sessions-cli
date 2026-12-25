@@ -86,7 +86,8 @@ export const stateKey = ({ dir, sessionId }: Session) =>
 
 // Ours to bin. A session run from the home folder is a chat too, and binning
 // its folder would bin everything.
-export const isManagedChatDir = (dir: string) => dir.startsWith(CHATS_DIR + sep)
+export const isManagedChatDir = (dir: string) =>
+  resolve(dir).startsWith(CHATS_DIR + sep)
 
 // Claude Code writes Windows paths with either slash; resolve() settles on one.
 export const shortPath = (dir: string) => resolve(dir).replace(HOME, "~")
