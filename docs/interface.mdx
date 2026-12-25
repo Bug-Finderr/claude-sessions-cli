@@ -1,6 +1,6 @@
 ---
 title: 🖥️ Interface
-description: The three-tab layout, navigation, and key bindings of the TUI.
+description: The two-tab layout, navigation, and key bindings of the TUI.
 ---
 
 The TUI opens to a tabbed session browser. Switch tabs with `←` / `→` or cycle
@@ -13,7 +13,6 @@ resume the highlighted session.
 | ------------- | -------------------------------------------------------------------------------- |
 | **Code**      | Sessions from project directories, grouped by project, expand/collapse per group |
 | **Chat**      | Sessions from `~/.claude-sessions/chats/`, with pin stars and `#tag` folders     |
-| **Scheduled** | Placeholder for scheduled tasks (coming soon)                                    |
 
 Code sessions are read from your project history and grouped by project. Press
 `space` on a project header to expand or collapse its sessions. The Chat tab is
@@ -39,16 +38,21 @@ You never have to remember which flag a session needs.
 | `tab`   | Anywhere        | Cycle to the next tab                      |
 | `enter` | Session / group | Open or resume the session in Claude Code  |
 | `space` | Group header    | Expand or collapse the project / tag group |
+| `space` | Session         | Select or unselect the session             |
+| `a`     | List            | Select or unselect every session in view   |
+| `n`     | Code tab        | Show only named sessions, or all           |
+| `M`     | Code session    | Move the session to another folder         |
+| `d`     | Selection       | Delete the selected sessions               |
 | `d`     | Session         | Delete session (with confirmation)         |
 | `d`     | Project header  | Delete all sessions for that project       |
-| `r`     | Code session    | Rename the session label                   |
+| `r`     | Session         | Rename the session label                   |
 | `p`     | Chat session    | Pin or unpin (★) the session               |
 | `t`     | Chat session    | Set or remove a `#tag` for the session     |
 | `m`     | Chat session    | Preview the session's `CLAUDE.md` inline   |
-| `f`     | Chat session    | Open the session folder in Finder          |
+| `f`     | Chat session    | Open the session folder                    |
 | `/`     | List            | Enter search mode — filter by name or path |
 | `C`     | List            | Open clean mode                            |
-| `esc`   | List            | Clear a kept search filter                 |
+| `esc`   | List            | Clear the selection, then a kept filter    |
 | `q`     | List            | Quit                                       |
 
 ## 🔍 Live search
