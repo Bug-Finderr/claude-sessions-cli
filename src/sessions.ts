@@ -1,6 +1,6 @@
 // Domain layer: where sessions live on disk and what we do to them.
 // UI lives in index.tsx, the deletion engine in complete-delete.ts.
-import { readdir, stat } from "fs/promises"
+import { readdir, readFile, stat } from "fs/promises"
 import {
   existsSync,
   mkdirSync,
@@ -10,6 +10,10 @@ import {
 } from "fs"
 import { basename, join, sep } from "path"
 import { homedir } from "os"
+import { setImmediate as nextTurn } from "timers/promises"
+import type { CleanItem } from "./clean"
+import { knownMeta } from "./transcripts"
+import type { TranscriptFile, TranscriptMeta } from "./transcripts"
 import {
   deleteSessionData,
   findOrphanArtifacts,
@@ -64,12 +68,8 @@ export type Session = {
   hasClaudeMd?: boolean
   pinned?: boolean
   tag?: string
-}
-
-export type CleanItem = {
-  label: string
-  reason: string
-  execute: () => void
+  // Set until the transcript has been read: title and prompt are still unknown.
+  unread?: TranscriptFile
 }
 
 export type DeleteOutcome = "done" | "live-marker" | "live-recent" | "failed"
@@ -131,61 +131,6 @@ export const removeFromClaudeJson = (dir: string) => {
 export const toProjectDirName = (absPath: string) =>
   absPath.replace(/[^a-zA-Z0-9]/g, "-")
 
-const normaliseSessionText = (value: string) =>
-  value
-    .trim()
-    .replace(/^#+\s+/, "")
-    .replace(/^[-*+]\s+(?:\[[ xX]\]\s*)?/, "")
-    .replace(/[*_`]+/g, "")
-    .replace(/\s+/g, " ")
-    .slice(0, 200)
-
-export const readFirstPrompt = (filePath: string): string => {
-  try {
-    const content = readFileSync(filePath, "utf8")
-    const lines = content.split("\n")
-    let count = 0
-    for (const line of lines) {
-      if (!line.trim()) continue
-      if (++count > 200) break
-      try {
-        const obj = JSON.parse(line)
-        if (
-          obj.type === "user" &&
-          typeof obj.message?.content === "string" &&
-          !obj.message.content.startsWith("<") &&
-          !obj.message.content.includes("tool_use_id")
-        ) {
-          return normaliseSessionText(obj.message.content)
-        }
-      } catch {}
-    }
-  } catch {}
-  return ""
-}
-
-const readSessionTitle = (filePath: string): string => {
-  try {
-    const content = readFileSync(filePath, "utf8")
-    const lines = content.split("\n")
-    let title = ""
-    for (const line of lines) {
-      if (!line.trim()) continue
-      try {
-        const obj = JSON.parse(line)
-        if (obj.type !== "custom-title") continue
-        const value =
-          obj.customTitle ?? obj.sessionTitle ?? obj.title ?? obj.name
-        if (typeof value === "string" && value.trim()) {
-          title = normaliseSessionText(value)
-        }
-      } catch {}
-    }
-    return title
-  } catch {}
-  return ""
-}
-
 const buildSessionLabel = (
   sessionTitle: string,
   firstPrompt: string,
@@ -196,6 +141,18 @@ const buildSessionLabel = (
   }
   return sessionTitle || firstPrompt || fallback
 }
+
+export const withMeta = (session: Session, meta: TranscriptMeta): Session => ({
+  ...session,
+  unread: undefined,
+  label: buildSessionLabel(
+    meta.title,
+    meta.prompt,
+    session.projectLabel ?? session.label,
+  ),
+  title: meta.title || undefined,
+  prompt: meta.prompt || undefined,
+})
 
 const loadSessionLabels = (): Record<string, string> => {
   try {
@@ -248,6 +205,8 @@ export const saveSessionTag = (dir: string, tag: string) => {
   writeFileSync(SESSION_TAGS_FILE, JSON.stringify(tags, null, 2))
 }
 
+// Lists every session from file names and dates alone, so the rows and their order
+// are complete and final at once. Titles and prompts come later, from `unread`.
 export const loadSessions = async (): Promise<Session[]> => {
   const sessions: Session[] = []
 
@@ -277,17 +236,14 @@ export const loadSessions = async (): Promise<Session[]> => {
               jsonlFiles.map(async (f: string) => {
                 try {
                   const jsonlPath = join(claudeProjectDir, f)
-                  const mtime = (await stat(jsonlPath)).mtimeMs / 1000
+                  const { mtimeMs, size } = await stat(jsonlPath)
+                  const mtime = mtimeMs / 1000
                   const sessionId = f.replace(".jsonl", "")
-                  const firstPrompt =
-                    type === "code" ? readFirstPrompt(jsonlPath) : ""
-                  const title =
-                    type === "code" ? readSessionTitle(jsonlPath) : ""
+                  const transcript = { path: jsonlPath, mtime, size }
                   sessions.push({
                     dir: cwd,
-                    label: buildSessionLabel(title, firstPrompt, projectLabel),
-                    title: title || undefined,
-                    prompt: firstPrompt || undefined,
+                    label: projectLabel,
+                    unread: type === "code" ? transcript : undefined,
                     path: shortPath,
                     type,
                     mtime,
@@ -338,8 +294,7 @@ export const loadSessions = async (): Promise<Session[]> => {
       (s.sessionId && labelOverrides[s.sessionId]) || labelOverrides[s.dir]
     if (override) {
       s.label = override
-      s.title = undefined
-      s.prompt = undefined
+      s.unread = undefined
     }
   }
 
@@ -352,7 +307,14 @@ export const loadSessions = async (): Promise<Session[]> => {
     }
   }
 
-  return sessions.sort((a, b) => b.mtime - a.mtime)
+  return sessions
+    .map((s) => {
+      const meta = s.unread && knownMeta(s.unread)
+      return meta ? withMeta(s, meta) : s
+    })
+    .sort(
+      (a, b) => b.mtime - a.mtime || sessionKey(a).localeCompare(sessionKey(b)),
+    )
 }
 
 export const findCleanItems = async (): Promise<CleanItem[]> => {
@@ -360,26 +322,36 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
 
   if (!existsSync(CLAUDE_JSON)) return items
 
-  let projects: Record<string, unknown> = {}
+  // Without the list of projects every history would look orphaned.
+  let projects: Record<string, unknown> | undefined
   try {
-    projects = JSON.parse(readFileSync(CLAUDE_JSON, "utf8")).projects ?? {}
-  } catch {
-    return items
-  }
+    projects = JSON.parse(readFileSync(CLAUDE_JSON, "utf8")).projects
+  } catch {}
+  if (!projects) return items
 
   const projectPaths = Object.keys(projects)
+  // Different paths can share one history folder (`a-b` and `a/b`). Such a folder
+  // is never removed on behalf of one of them.
+  const owners = new Map<string, number>()
+  for (const cwd of projectPaths) {
+    const name = toProjectDirName(cwd)
+    owners.set(name, (owners.get(name) ?? 0) + 1)
+  }
 
   for (const cwd of projectPaths) {
     const projectDir = join(CLAUDE_PROJECTS, toProjectDirName(cwd))
     const shortCwd = cwd.replace(HOME, "~")
+    const isShared = owners.get(toProjectDirName(cwd))! > 1
 
     if (!existsSync(cwd)) {
       items.push({
+        id: `ghost:${cwd}`,
         label: shortCwd,
         reason: "ghost (directory deleted)",
         execute: () => {
           removeFromClaudeJson(cwd)
-          if (existsSync(projectDir)) trashPath(projectDir)
+          if (!isShared && existsSync(projectDir))
+            trashPath(projectDir)
         },
       })
       continue
@@ -387,6 +359,7 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
 
     if (!existsSync(projectDir)) {
       items.push({
+        id: `no-history:${cwd}`,
         label: shortCwd,
         reason: "no history",
         execute: () => removeFromClaudeJson(cwd),
@@ -400,11 +373,12 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
       )
       if (!jsonlFiles.length)
         items.push({
+          id: `no-history:${cwd}`,
           label: shortCwd,
           reason: "no history",
           execute: () => {
             removeFromClaudeJson(cwd)
-            trashPath(projectDir)
+            if (!isShared) trashPath(projectDir)
           },
         })
     } catch {}
@@ -417,6 +391,7 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
         if (!knownDirNames.has(dir)) {
           const fullPath = join(CLAUDE_PROJECTS, dir)
           items.push({
+            id: `orphan:${dir}`,
             label: fullPath.replace(HOME, "~"),
             reason: "orphaned history",
             execute: () => trashPath(fullPath),
@@ -441,6 +416,7 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
     }
     for (const [kind, group] of byKind)
       items.push({
+        id: `artifacts:${kind}`,
         label: `${group.paths.length} × ${kind} (${formatBytes(group.bytes)})`,
         reason: "orphaned session artifacts",
         execute: () => {
@@ -451,6 +427,7 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
 
   return items
 }
+
 
 export const deleteSession = (
   session: Session,
@@ -568,21 +545,34 @@ const ensureClaudeJsonProject = (dir: string) => {
   } catch {}
 }
 
-export const analyzeSessionMove = (
+export type MoveAnalysis = { lineCount: number; embeddedRefs: number }
+
+const ANALYSIS_SLICE = 4 * 1024 * 1024
+
+// Hands the event loop back between slices, so keys keep working on a large
+// transcript.
+export const analyzeSessionMove = async (
   sessionId: string,
   fromDir: string,
-): { lineCount: number; embeddedRefs: number } => {
+): Promise<MoveAnalysis> => {
   try {
-    const srcPath = join(
-      CLAUDE_PROJECTS,
-      toProjectDirName(fromDir),
-      `${sessionId}.jsonl`,
+    const content = await readFile(
+      join(CLAUDE_PROJECTS, toProjectDirName(fromDir), `${sessionId}.jsonl`),
     )
-    const lines = readFileSync(srcPath, "utf8")
-      .split("\n")
-      .filter((l) => l.trim())
+    let lineCount = 0
     let embeddedRefs = 0
-    for (const line of lines) {
+    let sliceStart = 0
+    for (let start = 0; start < content.length;) {
+      const newline = content.indexOf("\n", start)
+      const end = newline === -1 ? content.length : newline
+      const line = content.toString("utf8", start, end)
+      start = end + 1
+      if (start - sliceStart > ANALYSIS_SLICE) {
+        sliceStart = start
+        await nextTurn()
+      }
+      if (!line.trim()) continue
+      lineCount++
       const occurrences = line.split(fromDir).length - 1
       let cwd: unknown
       try {
@@ -590,7 +580,7 @@ export const analyzeSessionMove = (
       } catch {}
       embeddedRefs += Math.max(0, occurrences - (cwd === fromDir ? 1 : 0))
     }
-    return { lineCount: lines.length, embeddedRefs }
+    return { lineCount, embeddedRefs }
   } catch {
     return { lineCount: 0, embeddedRefs: 0 }
   }
