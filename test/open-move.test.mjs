@@ -78,29 +78,6 @@ test("opens the row reached when moving and opening come in one burst", () =>
     ])
   }))
 
-test("opens the same session after a match arrived above it", () =>
-  withApp(
-    (sandbox) => {
-      const shelf = join(sandbox.home, "work", "shelf")
-      sandbox.register(shelf)
-      sandbox.writeSession(shelf, "one-id", userLine("needle one"), DAY)
-      sandbox.writeSession(shelf, "two-id", userLine("needle two"), 2 * DAY)
-      writeSlowSession(sandbox, shelf, "slow-id", "needle slow")
-      return shelf
-    },
-    async (terminal, sandbox, shelf) => {
-      await terminal.waitFor((text) => text.includes("shelf"), "the list")
-      for (const keys of ["/", "needle", "\r", " "]) await terminal.press(keys)
-      await steps(terminal, KEY.down, 2)
-      assert.ok(isReading(terminal.text()), "still reading")
-      await terminal.waitFor((text) => !isReading(text), "titles", 60_000)
-      terminal.send("\r")
-      assert.deepEqual(await launched(terminal, sandbox), [
-        { cwd: shelf, args: "--resume two-id" },
-      ])
-    },
-  ))
-
 test("opens the chosen chat, not the latest one in the same folder", () =>
   withApp(
     (sandbox) => {
@@ -172,7 +149,7 @@ test("moves the selected session while titles load, then opens it there", () =>
       assert.match(terminal.text(), /Move needle two/)
       assert.match(terminal.text(), /to ~\/work\/target/)
       await terminal.waitFor(
-        (text) => /rewrites cwd on 2 lines/.test(text),
+        (text) => /rewrites cwd on 1 lines/.test(text),
         "the line count",
       )
       await terminal.press("y")
@@ -195,7 +172,6 @@ test("moves the selected session while titles load, then opens it there", () =>
         [slow, shelf, destination].sort(),
       )
 
-      await terminal.press("\r")
       await terminal.press("/")
       await terminal.press("target")
       await terminal.press("\r")

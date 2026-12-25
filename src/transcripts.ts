@@ -16,15 +16,16 @@ const NEWLINE = 0x0a
 const SPACE = 0x20
 // Quotes included: inside another JSON string they are escaped, so a transcript
 // that merely talks about titles does not match.
-const TITLE_MARKER = Buffer.from('"custom-title"')
+const TITLE_MARKER = Buffer.from('-title"')
 const USER_MARKER = Buffer.from('"user"')
+const CWD_FIELD = /"cwd":("(?:[^"\\]|\\["\\/bfnrt])*")/g
 
 export const normaliseSessionText = (value: string) =>
   value
     .trim()
     .replace(/^#+\s+/, "")
     .replace(/^[-*+]\s+(?:\[[ xX]\]\s*)?/, "")
-    .replace(/[*_`]+/g, "")
+    .replace(/[*`]+/g, "")
     .replace(/\s+/g, " ")
     .slice(0, 200)
 
@@ -36,26 +37,25 @@ const parseLine = (line: Buffer) => {
   }
 }
 
+const textOf = (content: unknown): string => {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content
+    .map(({ type, text }) => (type === "image" ? "[image]" : (text ?? "")))
+    .filter((text) => !text.startsWith("<"))
+    .join(" ")
+    .trim()
+}
+
 const promptOf = (line: Buffer): string | undefined => {
   if (!line.includes(USER_MARKER)) return undefined
   const entry = parseLine(line)
-  const content = entry?.message?.content
-  if (
-    entry?.type !== "user" ||
-    typeof content !== "string" ||
-    content.startsWith("<") ||
-    content.includes("tool_use_id")
-  )
+  if (entry?.type !== "user" || entry.isMeta || entry.isCompactSummary)
     return undefined
-  return normaliseSessionText(content)
-}
-
-const titleOf = (line: Buffer): string => {
-  const entry = parseLine(line)
-  if (entry?.type !== "custom-title") return ""
-  const value =
-    entry.customTitle ?? entry.sessionTitle ?? entry.title ?? entry.name
-  return typeof value === "string" ? normaliseSessionText(value) : ""
+  const text = textOf(entry.message?.content)
+  return !text || text.startsWith("<") || text.includes("tool_use_id")
+    ? undefined
+    : normaliseSessionText(text)
 }
 
 const readAt = async (file: FileHandle, start: number, length: number) => {
@@ -99,10 +99,12 @@ const readPrompt = async (file: FileHandle): Promise<string> => {
 }
 
 // The last title wins and can sit anywhere, so read backwards and stop at the
-// first one found.
+// first one found. One that Claude made up only counts when nobody chose one.
 const readTitle = async (file: FileHandle, size: number): Promise<string> => {
-  for (let end = size; end > 0; end -= SCAN_CHUNK) {
-    const start = Math.max(0, end - SCAN_CHUNK)
+  let generated = ""
+  for (let end = size, start = 0; end > 0; end = start) {
+    // Nearly always in the last few KB.
+    start = Math.max(0, end - (end === size ? HEAD_CHUNK : SCAN_CHUNK))
     const length = Math.min(size, end + SCAN_OVERLAP) - start
     const chunk = await readAt(file, start, length)
     const reachesEnd = start + length >= size
@@ -112,59 +114,53 @@ const readTitle = async (file: FileHandle, size: number): Promise<string> => {
       if (before === -1 && start > 0) break
       const after = chunk.indexOf(NEWLINE, match)
       if (after !== -1 || reachesEnd) {
-        const title = titleOf(
+        const entry = parseLine(
           chunk.subarray(before + 1, after === -1 ? chunk.length : after),
         )
+        const title = normaliseSessionText(entry?.customTitle ?? "")
         if (title) return title
+        generated ||= normaliseSessionText(entry?.aiTitle ?? "")
       }
       if (before <= 0) break
       match = chunk.lastIndexOf(TITLE_MARKER, before - 1)
     }
   }
-  return ""
+  return generated
 }
 
 export const readTranscript = async (
   path: string,
   size: number,
 ): Promise<TranscriptMeta> => {
-  const file = await open(path, "r")
-  try {
-    return {
-      prompt: await readPrompt(file),
-      title: await readTitle(file, size),
-    }
-  } finally {
-    await file.close()
-  }
+  await using file = await open(path)
+  return { prompt: await readPrompt(file), title: await readTitle(file, size) }
+}
+
+// The folders a session ran in, as far as both ends of its transcript tell.
+// Entering a worktree moves all of it, so the start alone can name another one.
+export const readCwds = async (
+  path: string,
+  size: number,
+): Promise<string[]> => {
+  await using file = await open(path)
+  const ends = await Promise.all(
+    [0, Math.max(0, size - HEAD_CHUNK)].map((start) =>
+      readAt(file, start, HEAD_CHUNK),
+    ),
+  )
+  return ends.flatMap((end) =>
+    [...end.toString("utf8").matchAll(CWD_FIELD)].map(([, cwd]) =>
+      JSON.parse(cwd!),
+    ),
+  )
 }
 
 export const readPromptFrom = async (path: string): Promise<string> => {
-  const file = await open(path, "r")
-  try {
-    return await readPrompt(file)
-  } finally {
-    await file.close()
-  }
+  await using file = await open(path)
+  return await readPrompt(file)
 }
 
-const known = new Map<
-  string,
-  { mtime: number; size: number; meta: TranscriptMeta }
->()
-const reading = new Map<string, Promise<TranscriptMeta>>()
-const queue: (() => Promise<void>)[] = []
-let active = 0
-
-const pump = () => {
-  while (active < CONCURRENT_READS && queue.length) {
-    active++
-    void queue.shift()!().finally(() => {
-      active--
-      pump()
-    })
-  }
-}
+const known = new Map<string, TranscriptFile & { meta: TranscriptMeta }>()
 
 export const knownMeta = ({
   path,
@@ -176,25 +172,22 @@ export const knownMeta = ({
 }
 
 // Never rejects: an unreadable transcript simply has no title and no prompt.
-export const requestMeta = (file: TranscriptFile): Promise<TranscriptMeta> => {
-  const ready = knownMeta(file)
-  if (ready) return Promise.resolve(ready)
-  const key = `${file.path}\0${file.mtime}\0${file.size}`
-  const running = reading.get(key)
-  if (running) return running
-  const request = new Promise<TranscriptMeta>((resolve) => {
-    queue.push(async () => {
-      try {
-        const meta = await readTranscript(file.path, file.size)
-        known.set(file.path, { mtime: file.mtime, size: file.size, meta })
-        resolve(meta)
-      } catch {
-        resolve({ title: "", prompt: "" })
-      }
-      reading.delete(key)
-    })
-  })
-  reading.set(key, request)
-  pump()
-  return request
+export const readMetas = async (
+  files: TranscriptFile[],
+  onRead: () => void,
+  isStale: () => boolean,
+) => {
+  const rest = files.values()
+  const work = async () => {
+    for (const file of rest) {
+      const meta = await readTranscript(file.path, file.size).catch(() => ({
+        title: "",
+        prompt: "",
+      }))
+      if (isStale()) return
+      known.set(file.path, { ...file, meta })
+      onRead()
+    }
+  }
+  await Promise.all(Array.from({ length: CONCURRENT_READS }, work))
 }

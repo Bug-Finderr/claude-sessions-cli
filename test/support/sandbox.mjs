@@ -33,15 +33,14 @@ export const createSandbox = () => {
   mkdirSync(bin)
   mkdirSync(projectsDir, { recursive: true })
   for (const name of STUBBED) {
+    const log = (args) =>
+      `printf '%s\\t%s\\t%s\\n' "${name}" "$(pwd -P)" "${args}" >> "${callsFile}"`
     const body =
       name === "trash"
-        ? `case "$1" in "${home}"/*) ;; *) exit 1 ;; esac\nmkdir -p "${home}/binned"\nmv "$1" "${home}/binned/"`
-        : "exit 0"
+        ? `mkdir -p "${home}/binned"\nfor path in "$@"; do\n${log("$path")}\ncase "$path" in "${home}"/*) mv "$path" "${home}/binned/" ;; *) exit 1 ;; esac\ndone`
+        : log("$*")
     const path = join(bin, name)
-    writeFileSync(
-      path,
-      `#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' "${name}" "$(pwd -P)" "$*" >> "${callsFile}"\n${body}\n`,
-    )
+    writeFileSync(path, `#!/bin/sh\n${body}\n`)
     chmodSync(path, 0o755)
   }
 

@@ -1,243 +1,34 @@
-// Complete per-session deletion for Claude Code's on-disk state.
-//
-// A session is not just projects/<P>/<uuid>.jsonl — as of Claude Code
-// v2.1.220 it leaves artifacts in eleven locations under the config dir
-// plus three shared files that need editing rather than deleting:
-//
-//   projects/*/<uuid>.jsonl        transcript (any project dir, worktrees too)
-//   projects/*/<uuid>/             sidecars: subagents/, tool-results/, workflows/
-//   file-history/<uuid>/           rewind checkpoints
-//   tasks/<uuid>/                  task state
-//   security/security_warnings_state_<uuid>.json   (older versions: config root)
-//   session-env/<uuid>/
-//   image-cache/<uuid>/            pasted images
-//   debug/<uuid>.txt
-//   todos/<uuid>*.json             legacy layout
-//   jobs/<8hex>/                   background jobs whose state.json owns the session
-//   <top-level>/<uuid>[.ext]       safety net for layouts newer than this list
-//
-//   history.jsonl                  prompt lines carry a sessionId field
-//   ~/.claude.json                 lastSessionId / activeWorktreeSession per project
-//   usage.db                       sessions / turns / processed_files rows
-//
-// Discovery is separated from deletion so the UI can preview what a delete
-// will touch, and everything takes the config dir as input so tests run
-// against a throwaway fixture instead of the real ~/.claude.
+// Finds and removes everything Claude Code (v2.1.220) keeps for a session.
 import { spawnSync } from "child_process"
 import {
   existsSync,
+  mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "fs"
-import { join } from "path"
-import { createRequire } from "module"
+import { basename, dirname, join, sep } from "path"
 
-// Not a normal import: esbuild's builtin-module list predates node:sqlite,
-// so it rewrites `import ... from "node:sqlite"` into a bare "sqlite"
-// package import that crashes at startup. require() through createRequire
-// is opaque to the bundler and reaches the real builtin.
-const { DatabaseSync } = createRequire(import.meta.url)(
-  "node:sqlite",
-) as typeof import("node:sqlite")
+export type ClaudeEnv = { configDir: string; claudeJsonPath: string }
+export type Artifact = { path: string; store: string }
+export type DeleteOutcome = "done" | "running" | "recent" | "failed"
 
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-// A session whose files changed this recently is treated as running even
-// without a PID marker: background/workflow sessions never write one.
-export const RECENT_ACTIVITY_MS = 15 * 60_000
-
-// Move files/directories to the OS trash. Returns the paths that could NOT
-// be trashed instead of throwing, so one locked file doesn't abort the rest.
-// Windows spawns ONE PowerShell for the whole batch — process startup and
-// Add-Type dominate the cost (~0.5s), per-path recycling is cheap.
-export const trashPaths = (paths: string[]): string[] => {
-  if (paths.length === 0) return []
-  if (process.platform === "win32") {
-    const script = [
-      "$ErrorActionPreference = 'Stop'",
-      "Add-Type -AssemblyName Microsoft.VisualBasic",
-      "$failed = @()",
-      "foreach ($t in ($env:TRASH_TARGETS | ConvertFrom-Json)) {",
-      "  try {",
-      "    if (Test-Path -LiteralPath $t -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($t, 'OnlyErrorDialogs', 'SendToRecycleBin') }",
-      "    elseif (Test-Path -LiteralPath $t) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($t, 'OnlyErrorDialogs', 'SendToRecycleBin') }",
-      "  } catch { $failed += $t }",
-      "}",
-      "ConvertTo-Json -InputObject $failed -Compress",
-      // joined with newlines: a ";" join would split if/elseif into
-      // separate statements and break the script at parse time
-    ].join("\n")
-    const res = spawnSync("powershell", ["-NoProfile", "-Command", script], {
-      env: { ...process.env, TRASH_TARGETS: JSON.stringify(paths) },
-    })
-    if (res.status !== 0) return paths.filter((p) => existsSync(p))
-    try {
-      return JSON.parse(res.stdout.toString().trim() || "[]")
-    } catch {
-      return paths.filter((p) => existsSync(p))
-    }
-  }
-  const res = spawnSync("trash", paths)
-  if (res.status === 0) return []
-  if (res.status === null)
-    // trash CLI not installed (stock Linux, macOS < 14) — nothing was deleted
-    return [...paths]
-  // partial failure: retry one by one to find out which
-  return paths.filter((p) => spawnSync("trash", [p]).status !== 0)
-}
-
-export const trashPath = (p: string) => {
-  const failed = trashPaths([p])
-  if (failed.length > 0)
-    throw new Error(`could not move to trash: ${failed[0]}`)
-}
-
-export type ClaudeEnv = {
-  configDir: string
-  claudeJsonPath: string
-}
-
-export type Artifact = {
-  path: string
-  kind: string
-  bytes: number
-  newestMs: number
-}
-
-export type Discovery = {
-  artifacts: Artifact[]
-  totalBytes: number
-  historyLines: number
-  claudeJsonRefs: number
-  usageDbRows: number
-  live: boolean
-  // "marker": a running process owns it — hard block. "recent": only the
-  // activity heuristic fired, which can't tell "running" from "exited
-  // seconds ago" — deletable with force.
-  liveKind?: "marker" | "recent"
-}
-
-export type DeleteResult = {
-  status: "done" | "live" | "failed"
-  // set on a "live" refusal: which guard fired, freshly evaluated
-  liveKind?: "marker" | "recent"
-  removed: string[]
-  failed: string[]
-  historyLinesRemoved: number
-  claudeJsonEdited: boolean
-  usageDb: "cleaned" | "skipped" | "none"
-}
-
-export const formatBytes = (n: number) => {
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
-  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`
-}
-
-const safeStat = (p: string) => {
-  try {
-    return statSync(p)
-  } catch {
-    return null
-  }
-}
-
-// Total size AND newest mtime in one walk — the mtime doubles as the
-// liveness signal for marker-less running sessions.
-const statsOf = (p: string): { bytes: number; newestMs: number } => {
-  const st = safeStat(p)
-  if (!st) return { bytes: 0, newestMs: 0 }
-  let bytes = st.isDirectory() ? 0 : st.size
-  let newestMs = st.mtimeMs
-  if (st.isDirectory()) {
-    try {
-      for (const e of readdirSync(p)) {
-        const child = statsOf(join(p, e))
-        bytes += child.bytes
-        if (child.newestMs > newestMs) newestMs = child.newestMs
-      }
-    } catch {}
-  }
-  return { bytes, newestMs }
-}
-
-const listDirs = (p: string) => {
-  try {
-    return readdirSync(p, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-  } catch {
-    return []
-  }
-}
-
-const listEntries = (p: string) => {
-  try {
-    return readdirSync(p)
-  } catch {
-    return []
-  }
-}
-
-const readJson = (p: string): any => {
-  try {
-    return JSON.parse(readFileSync(p, "utf8"))
-  } catch {
-    return null
-  }
-}
-
-const pidAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (e: any) {
-    // EPERM means the process exists but belongs to someone else
-    return e?.code === "EPERM"
-  }
-}
-
-// Session UUIDs of live Claude Code processes, from the PID markers the CLI
-// writes while running. A marker whose pid is dead is a leftover from a
-// crash — Claude Code itself sweeps those on next launch, so ignore it
-// rather than blocking deletion forever.
-const markerLiveIds = (configDir: string) => {
-  const ids = new Set<string>()
-  for (const f of listEntries(join(configDir, "sessions"))) {
-    const marker = readJson(join(configDir, "sessions", f))
-    if (typeof marker?.sessionId !== "string") continue
-    if (typeof marker.pid === "number" && !pidAlive(marker.pid)) continue
-    ids.add(marker.sessionId)
-  }
-  return ids
-}
-
-// Top-level dirs the safety-net scan must not treat as per-session storage:
-// either not session-keyed or already handled explicitly above it.
-const SCAN_SKIP = new Set([
+const UUID = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+const UUID_RE = new RegExp(`^${UUID}$`)
+// At most one extension: anything looser takes files people made, such as
+// notes-about-<uuid>.txt or <uuid>.jsonl.bak.
+const ARTIFACT_RE = new RegExp(
+  `^(?:security_warnings_state_)?(${UUID})(?:-agent-${UUID})?(?:\\.[a-z0-9]+)?$`,
+)
+// Known to be named after sessions. Other folders count when a session is
+// deleted, but nothing in them is ever called a leftover.
+const STORES = new Set([
   "projects",
-  "plugins",
-  "sessions",
-  "shell-snapshots",
-  "paste-cache",
-  "plans",
-  "backups",
-  "agents",
-  "jobs",
-  "worktrees",
-  "memory",
-  "statsig",
-  "commands",
-  "skills",
-  "hooks",
-  "ide",
-  "local",
   "file-history",
   "tasks",
   "session-env",
@@ -245,316 +36,320 @@ const SCAN_SKIP = new Set([
   "debug",
   "security",
   "todos",
+  "jobs",
+])
+const PEOPLES_OWN = new Set([
+  "agents",
+  "backups",
+  "commands",
+  "hooks",
+  "memory",
+  "plans",
+  "plugins",
+  "skills",
+  "worktrees",
 ])
 
-const historyNeedle = (sessionId: string) => `"sessionId":"${sessionId}"`
+// Files can still change without a running process to show for it: background
+// sessions leave no marker.
+const RECENT_MS = 15 * 60_000
 
-const countHistoryLines = (env: ClaudeEnv, sessionId: string) => {
-  const p = join(env.configDir, "history.jsonl")
-  if (!existsSync(p)) return 0
-  let count = 0
-  for (const line of readFileSync(p, "utf8").split("\n"))
-    if (line.includes(historyNeedle(sessionId))) count++
-  return count
-}
-
-const claudeJsonRefCount = (env: ClaudeEnv, sessionId: string) => {
-  const json = readJson(env.claudeJsonPath)
-  if (!json?.projects) return 0
-  let count = 0
-  for (const entry of Object.values<any>(json.projects)) {
-    if (entry?.lastSessionId === sessionId) count++
-    if (entry?.activeWorktreeSession?.sessionId === sessionId) count++
-  }
-  return count
-}
-
-const usageDbRowCount = (env: ClaudeEnv, sessionId: string) => {
-  const p = join(env.configDir, "usage.db")
-  if (!existsSync(p)) return 0
+const list = (...path: string[]) => {
   try {
-    const db = new DatabaseSync(p, { readOnly: true })
-    try {
-      const one = (sql: string) =>
-        (db.prepare(sql).get(sessionId) as { n: number }).n
-      return (
-        one("SELECT COUNT(*) n FROM sessions WHERE session_id = ?") +
-        one("SELECT COUNT(*) n FROM turns WHERE session_id = ?")
-      )
-    } finally {
-      db.close()
-    }
+    return readdirSync(join(...path))
   } catch {
-    return 0
+    return []
   }
 }
 
-export const discoverSession = (
-  sessionId: string,
-  env: ClaudeEnv,
-  now: number = Date.now(),
-): Discovery => {
-  if (!UUID_RE.test(sessionId))
-    throw new Error(`not a session UUID: ${sessionId}`)
-  const dir = env.configDir
-  const artifacts: Artifact[] = []
-  const seen = new Set<string>()
-  const add = (p: string, kind: string) => {
-    if (seen.has(p) || !existsSync(p)) return
-    seen.add(p)
-    artifacts.push({ path: p, kind, ...statsOf(p) })
+export const readJson = (path: string): any => {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"))
+  } catch {
+    return undefined
+  }
+}
+
+export const findArtifacts = (dir: string): Map<string, Artifact[]> => {
+  const found = new Map<string, Artifact[]>()
+  const add = (id: string | undefined, store: string, path: string) => {
+    if (!id) return
+    const artifacts = found.get(id)
+    if (artifacts) artifacts.push({ path, store })
+    else found.set(id, [{ path, store }])
   }
 
-  // Transcripts and sidecar dirs can live under ANY project dir: sessions
-  // that entered a worktree leave sidecars under that project's dir too.
-  for (const project of listDirs(join(dir, "projects"))) {
-    add(join(dir, "projects", project, `${sessionId}.jsonl`), "transcript")
-    add(join(dir, "projects", project, sessionId), "sidecar")
+  const projects = join(dir, "projects")
+  for (const project of list(projects))
+    for (const name of list(projects, project))
+      if (name.endsWith(".jsonl") || UUID_RE.test(name))
+        add(
+          name.replace(/\.jsonl$/, ""),
+          "projects",
+          join(projects, project, name),
+        )
+
+  for (const name of list(dir, "jobs")) {
+    const job = join(dir, "jobs", name)
+    const state = readJson(join(job, "state.json"))
+    add(state?.sessionId, "jobs", job)
+    // The job belongs to the fork, only the copy in it is this session's.
+    const copy = join(job, "tmp", "parent-transcript.jsonl")
+    if (existsSync(copy)) add(state?.forkParentSessionId, "fork", copy)
   }
 
-  add(join(dir, "file-history", sessionId), "checkpoints")
-  add(join(dir, "tasks", sessionId), "tasks")
-  add(join(dir, "session-env", sessionId), "session-env")
-  add(join(dir, "image-cache", sessionId), "images")
-  add(join(dir, "debug", `${sessionId}.txt`), "debug log")
-  // Current versions keep this under security/, older ones at the root.
-  add(
-    join(dir, "security", `security_warnings_state_${sessionId}.json`),
-    "security state",
+  for (const top of list(dir)) {
+    const folder = join(dir, top)
+    add(ARTIFACT_RE.exec(top)?.[1], "security", folder)
+    if (top === "projects" || top === "jobs" || PEOPLES_OWN.has(top)) continue
+    // Not join(), which is slow for the thousands of names in here.
+    for (const name of list(folder))
+      add(ARTIFACT_RE.exec(name)?.[1], top, folder + sep + name)
+  }
+  return found
+}
+
+const isRunning = (pid: number) => {
+  try {
+    return process.kill(pid, 0)
+  } catch (error: any) {
+    // It exists, but belongs to someone else.
+    return error.code === "EPERM"
+  }
+}
+
+// From the markers Claude Code writes while it runs. A crash leaves one behind.
+export const runningSessions = (dir: string) =>
+  new Set<string>(
+    list(dir, "sessions")
+      .map((name) => readJson(join(dir, "sessions", name)))
+      .filter((marker) => marker?.sessionId && isRunning(marker.pid))
+      .map((marker) => marker.sessionId),
   )
-  add(join(dir, `security_warnings_state_${sessionId}.json`), "security state")
-  for (const f of listEntries(join(dir, "todos")))
-    if (f.startsWith(sessionId)) add(join(dir, "todos", f), "todos")
 
-  // Background jobs are keyed by the first 8 hex chars; ownership lives in
-  // state.json. A job that FORKED off this session keeps a full copy of the
-  // parent transcript in tmp/ — remove just that copy, not the fork's job.
-  for (const job of listDirs(join(dir, "jobs"))) {
-    const state = readJson(join(dir, "jobs", job, "state.json"))
-    if (!state) continue
-    if (state.sessionId === sessionId) add(join(dir, "jobs", job), "job")
-    else if (state.forkParentSessionId === sessionId)
-      add(join(dir, "jobs", job, "tmp", "parent-transcript.jsonl"), "job fork copy")
-  }
-
-  // Safety net for artifact types newer than the list above: entries named
-  // exactly after the uuid, or uuid + ONE extension, one level under
-  // unrecognised top-level dirs. Anything looser eats user-made files —
-  // a contains() match takes notes-about-<uuid>.txt, and even a
-  // startsWith(uuid + ".") match takes a <uuid>.jsonl.bak backup.
-  const artifactName = new RegExp(`^${sessionId}(\\.[a-z0-9]+)?$`, "i")
-  for (const top of listDirs(dir)) {
-    if (SCAN_SKIP.has(top)) continue
-    for (const entry of listEntries(join(dir, top)))
-      if (artifactName.test(entry)) add(join(dir, top, entry), `other (${top})`)
-  }
-
-  const liveKind = markerLiveIds(dir).has(sessionId)
-    ? ("marker" as const)
-    : artifacts.some((a) => a.newestMs > now - RECENT_ACTIVITY_MS)
-      ? ("recent" as const)
-      : undefined
-
-  return {
-    artifacts,
-    totalBytes: artifacts.reduce((sum, a) => sum + a.bytes, 0),
-    historyLines: countHistoryLines(env, sessionId),
-    claudeJsonRefs: claudeJsonRefCount(env, sessionId),
-    usageDbRows: usageDbRowCount(env, sessionId),
-    live: liveKind !== undefined,
-    liveKind,
-  }
-}
-
-// Atomic write: tmp file + rename, so a crash mid-write can never leave the
-// target truncated. The tmp file is cleaned up on failure.
-const atomicWrite = (p: string, content: string) => {
-  const tmp = `${p}.tmp-${process.pid}`
-  try {
-    writeFileSync(tmp, content)
-    renameSync(tmp, p)
-  } catch (e) {
-    rmSync(tmp, { force: true })
-    throw e
-  }
-}
-
-const filterHistory = (env: ClaudeEnv, sessionId: string) => {
-  const p = join(env.configDir, "history.jsonl")
-  if (!existsSync(p)) return 0
-  const needle = historyNeedle(sessionId)
-  const lines = readFileSync(p, "utf8").split("\n")
-  const kept = lines.filter((l) => !l.includes(needle))
-  const removed = lines.length - kept.length
-  if (removed > 0) atomicWrite(p, kept.join("\n"))
-  return removed
-}
-
-const stripClaudeJsonRefs = (env: ClaudeEnv, sessionId: string) => {
-  const raw = (() => {
-    try {
-      return readFileSync(env.claudeJsonPath, "utf8")
-    } catch {
-      return null
-    }
-  })()
-  if (!raw) return false
-  let json: any
-  try {
-    json = JSON.parse(raw)
-  } catch {
-    return false
-  }
-  if (!json?.projects) return false
-  let changed = false
-  for (const entry of Object.values<any>(json.projects)) {
-    if (entry?.lastSessionId === sessionId) {
-      delete entry.lastSessionId
-      changed = true
-    }
-    if (entry?.activeWorktreeSession?.sessionId === sessionId) {
-      delete entry.activeWorktreeSession
-      changed = true
-    }
-  }
-  if (changed)
-    atomicWrite(
-      env.claudeJsonPath,
-      JSON.stringify(json, null, raw.startsWith("{\n") ? 2 : undefined),
+const statsOf = (path: string): { bytes: number; newest: number } => {
+  const stat = statSync(path, { throwIfNoEntry: false })
+  if (!stat) return { bytes: 0, newest: 0 }
+  if (!stat.isDirectory()) return { bytes: stat.size, newest: stat.mtimeMs }
+  return list(path)
+    .map((name) => statsOf(join(path, name)))
+    .reduce(
+      (sum, { bytes, newest }) => ({
+        bytes: sum.bytes + bytes,
+        newest: Math.max(sum.newest, newest),
+      }),
+      { bytes: 0, newest: stat.mtimeMs },
     )
-  return changed
 }
 
-const cleanUsageDb = (
-  env: ClaudeEnv,
-  sessionId: string,
-): DeleteResult["usageDb"] => {
-  const p = join(env.configDir, "usage.db")
-  if (!existsSync(p)) return "none"
-  try {
-    const db = new DatabaseSync(p)
-    try {
-      db.prepare("DELETE FROM turns WHERE session_id = ?").run(sessionId)
-      db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId)
-      db.prepare("DELETE FROM processed_files WHERE path LIKE ?").run(
-        `%${sessionId}%`,
-      )
-    } finally {
-      db.close()
-    }
-    return "cleaned"
-  } catch {
-    // Locked by a running Claude Code — rows are only stale stats, skip.
-    return "skipped"
+export const formatBytes = (bytes: number) => {
+  const units = ["B", "KB", "MB", "GB"]
+  let i = 0
+  for (; bytes >= 1024 && i < units.length - 1; i++) bytes /= 1024
+  return `${bytes.toFixed(i ? 1 : 0)} ${units[i]}`
+}
+
+export const inspectArtifacts = (artifacts: Artifact[]) => {
+  const stats = artifacts.map(({ path }) => statsOf(path))
+  return {
+    bytes: stats.reduce((sum, { bytes }) => sum + bytes, 0),
+    isRecent: stats.some(({ newest }) => newest > Date.now() - RECENT_MS),
   }
+}
+
+// What sessions without a transcript left behind.
+export const findLeftovers = (dir: string): Artifact[] => {
+  const running = runningSessions(dir)
+  return [...findArtifacts(dir)]
+    .filter(
+      ([id, artifacts]) =>
+        !running.has(id) && !artifacts.some((a) => a.path.endsWith(".jsonl")),
+    )
+    .flatMap(([, artifacts]) => artifacts)
+    .filter(({ path, store }) => {
+      if (!STORES.has(store)) return false
+      const stat = statSync(path, { throwIfNoEntry: false })
+      return stat && stat.mtimeMs < Date.now() - RECENT_MS
+    })
+}
+
+const RECYCLE = `
+Add-Type -AssemblyName Microsoft.VisualBasic
+foreach ($t in ($input | ConvertFrom-Json)) {
+  try {
+    if (Test-Path -LiteralPath $t -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($t, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+    else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($t, 'OnlyErrorDialogs', 'SendToRecycleBin') }
+  } catch {}
+}`
+
+const recycle = (paths: string[]) =>
+  spawnSync("powershell", ["-NoProfile", "-Command", RECYCLE], {
+    // Escaped, since Windows PowerShell reads stdin in the OEM code page.
+    input: JSON.stringify(paths).replace(
+      /[\u007f-\uffff]/g,
+      (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    ),
+  })
+
+// Beyond this, Windows deletes for good, without a word, and takes everything in
+// the same folder along.
+const MAX_PATH = 259
+
+const isTooLong = (path: string) => {
+  try {
+    return readdirSync(path, { recursive: true }).some(
+      (name) => path.length + name.length >= MAX_PATH,
+    )
+  } catch {
+    return path.length > MAX_PATH
+  }
+}
+
+// As one entry, because the recycle bin takes 30 ms for each. The end of the
+// parent's name is enough to find things, and keeps every path short.
+const recycleTogether = (paths: string[], root: string) => {
+  const folder = mkdtempSync(join(dirname(root), "deleted-"))
+  const moved: [from: string, to: string][] = []
+  const stuck: string[] = []
+  for (const from of paths)
+    try {
+      const parent = join(folder, basename(dirname(from)).slice(-20))
+      const to = join(parent, basename(from))
+      if (existsSync(to)) throw new Error("taken")
+      if (!existsSync(parent)) mkdirSync(parent)
+      renameSync(from, to)
+      moved.push([from, to])
+      if (!isTooLong(to)) continue
+      renameSync(to, from)
+      moved.pop()
+      stuck.push(from)
+    } catch {
+      stuck.push(from)
+    }
+  recycle([folder, ...stuck])
+  if (!existsSync(folder)) return
+  for (const [from, to] of moved.reverse()) renameSync(to, from)
+  rmSync(folder, { recursive: true })
+}
+
+// Moves paths to the OS trash and returns the ones still on disk.
+export const trashPaths = (paths: string[], root?: string): string[] => {
+  const left = () => paths.filter((path) => existsSync(path))
+  if (!left().length) return []
+  if (process.platform !== "win32") {
+    spawnSync("trash", paths)
+    // One bad path can stop the rest.
+    for (const path of left()) spawnSync("trash", [path])
+  } else if (root && (paths.length > 20 || paths.some(isTooLong)))
+    recycleTogether(paths, root)
+  else recycle(left())
+  return left()
+}
+
+const LOCK_STALE_MS = 10_000
+
+// Claude Code edits these files too, and holds a <file>.lock folder meanwhile.
+const editFile = (path: string, change: (text: string) => string) => {
+  if (!existsSync(path)) return true
+  const lock = `${path}.lock`
+  const temporary = `${path}.tmp-${process.pid}`
+  const giveUp = Date.now() + LOCK_STALE_MS
+  for (;;)
+    try {
+      mkdirSync(lock)
+      break
+    } catch {
+      const held = statSync(lock, { throwIfNoEntry: false })?.mtimeMs
+      if (held && Date.now() - held > LOCK_STALE_MS) rmdirSync(lock)
+      else if (Date.now() > giveUp) return false
+      else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    }
+  try {
+    const before = readFileSync(path, "utf8")
+    const after = change(before)
+    if (after !== before) {
+      // Renamed into place, so a crash cannot leave half a file.
+      writeFileSync(temporary, after, { mode: statSync(path).mode })
+      renameSync(temporary, path)
+    }
+    return true
+  } catch {
+    rmSync(temporary, { force: true })
+    return false
+  } finally {
+    rmdirSync(lock)
+  }
+}
+
+export const editProjects = (
+  path: string,
+  change: (projects: Record<string, any>) => void,
+) =>
+  editFile(path, (text) => {
+    const json = JSON.parse(text)
+    change((json.projects ??= {}))
+    return JSON.stringify(json, null, 2)
+  })
+
+const promptOwner = (line: string) => /"sessionId":"([^"]+)"/.exec(line)?.[1]
+
+const historyPath = (env: ClaudeEnv) => join(env.configDir, "history.jsonl")
+
+export const countPrompts = (env: ClaudeEnv, id: string) =>
+  existsSync(historyPath(env))
+    ? readFileSync(historyPath(env), "utf8")
+        .split("\n")
+        .filter((line) => promptOwner(line) === id).length
+    : 0
+
+const forgetSessions = (env: ClaudeEnv, ids: string[]) => {
+  const gone = new Set<string | undefined>(ids)
+  const history = editFile(historyPath(env), (text) =>
+    text
+      .split("\n")
+      .filter((line) => !gone.has(promptOwner(line)))
+      .join("\n"),
+  )
+  const projects = editProjects(env.claudeJsonPath, (projects) => {
+    for (const entry of Object.values(projects)) {
+      if (gone.has(entry.lastSessionId)) delete entry.lastSessionId
+      if (gone.has(entry.activeWorktreeSession?.sessionId))
+        delete entry.activeWorktreeSession
+    }
+  })
+  return history && projects
 }
 
 export const deleteSessionData = (
-  sessionId: string,
+  ids: string[],
   env: ClaudeEnv,
-  remove: (paths: string[]) => string[] = trashPaths,
-  // force overrides the recent-activity heuristic (a session exited moments
-  // ago looks identical to a running one) but never a live PID marker
   force = false,
-): DeleteResult => {
-  const disc = discoverSession(sessionId, env)
-  if (disc.liveKind === "marker" || (disc.liveKind === "recent" && !force))
-    return {
-      status: "live",
-      liveKind: disc.liveKind,
-      removed: [],
-      failed: [],
-      historyLinesRemoved: 0,
-      claudeJsonEdited: false,
-      usageDb: "none",
-    }
-  const paths = disc.artifacts.map((a) => a.path)
-  const failed = remove(paths).filter((p) => existsSync(p))
-  const removed = paths.filter((p) => !failed.includes(p))
-
-  // Shared files are only edited once every artifact is gone: on a system
-  // where deletion itself fails (e.g. no trash CLI), stripping history
-  // lines and usage rows would silently destroy records of a session whose
-  // files all still exist.
-  let historyLinesRemoved = 0
-  let claudeJsonEdited = false
-  let usageDb: DeleteResult["usageDb"] = "none"
-  let sharedOk = true
-  if (failed.length === 0) {
-    try {
-      historyLinesRemoved = filterHistory(env, sessionId)
-    } catch {
-      sharedOk = false
-    }
-    try {
-      claudeJsonEdited = stripClaudeJsonRefs(env, sessionId)
-    } catch {
-      sharedOk = false
-    }
-    usageDb = cleanUsageDb(env, sessionId)
+  remove: typeof trashPaths = trashPaths,
+): Map<string, DeleteOutcome> => {
+  const artifacts = findArtifacts(env.configDir)
+  const running = runningSessions(env.configDir)
+  const outcomes = new Map<string, DeleteOutcome>()
+  const doomed = new Map<string, string[]>()
+  for (const id of ids) {
+    const own = artifacts.get(id) ?? []
+    if (running.has(id)) outcomes.set(id, "running")
+    else if (!force && inspectArtifacts(own).isRecent)
+      outcomes.set(id, "recent")
+    else
+      doomed.set(
+        id,
+        own.map(({ path }) => path),
+      )
   }
 
-  return {
-    status: failed.length === 0 && sharedOk ? "done" : "failed",
-    removed,
-    failed,
-    historyLinesRemoved,
-    claudeJsonEdited,
-    usageDb,
-  }
-}
-
-export type OrphanArtifact = Artifact & { sessionId: string }
-
-// UUID-keyed artifacts whose session has no transcript anywhere — leftovers
-// from partial deletions (Claude Code's own age sweep is known to orphan
-// session-env, and most tools only ever remove the .jsonl). Anything
-// written recently is skipped: it may belong to a session that simply
-// hasn't flushed its transcript yet.
-export const findOrphanArtifacts = (
-  env: ClaudeEnv,
-  now: number = Date.now(),
-): OrphanArtifact[] => {
-  const dir = env.configDir
-  const transcripts = new Set<string>()
-  for (const project of listDirs(join(dir, "projects")))
-    for (const f of listEntries(join(dir, "projects", project)))
-      if (f.endsWith(".jsonl") && UUID_RE.test(f.slice(0, -6)))
-        transcripts.add(f.slice(0, -6).toLowerCase())
-  const live = markerLiveIds(dir)
-  const orphans: OrphanArtifact[] = []
-  const check = (p: string, uuid: string, kind: string) => {
-    const id = uuid.toLowerCase()
-    if (!UUID_RE.test(uuid) || transcripts.has(id) || live.has(uuid)) return
-    const stats = statsOf(p)
-    if (stats.newestMs > now - RECENT_ACTIVITY_MS) return
-    orphans.push({ path: p, kind, sessionId: uuid, ...stats })
-  }
-
-  for (const [sub, kind] of [
-    ["file-history", "checkpoints"],
-    ["tasks", "tasks"],
-    ["session-env", "session-env"],
-    ["image-cache", "images"],
-  ] as const)
-    for (const entry of listEntries(join(dir, sub)))
-      check(join(dir, sub, entry), entry, kind)
-
-  for (const f of listEntries(join(dir, "debug")))
-    if (f.endsWith(".txt")) check(join(dir, "debug", f), f.slice(0, -4), "debug log")
-  for (const f of listEntries(join(dir, "security"))) {
-    const m = f.match(/^security_warnings_state_(.+)\.json$/)
-    if (m) check(join(dir, "security", f), m[1], "security state")
-  }
-  for (const job of listDirs(join(dir, "jobs"))) {
-    const id = readJson(join(dir, "jobs", job, "state.json"))?.sessionId
-    if (typeof id === "string") check(join(dir, "jobs", job), id, "job")
-  }
-  // Sidecar dirs with no transcript next to them or anywhere else
-  // (left behind by worktree sessions and jsonl-only deleters).
-  for (const project of listDirs(join(dir, "projects")))
-    for (const entry of listDirs(join(dir, "projects", project)))
-      check(join(dir, "projects", project, entry), entry, "sidecar")
-
-  return orphans
+  const left = new Set(remove([...doomed.values()].flat(), env.configDir))
+  const gone = [...doomed.keys()].filter(
+    (id) => !doomed.get(id)!.some((path) => left.has(path)),
+  )
+  // Only once the files are gone: a session that is still there keeps its
+  // prompt history.
+  const isForgotten = !gone.length || forgetSessions(env, gone)
+  for (const id of doomed.keys())
+    outcomes.set(id, isForgotten && gone.includes(id) ? "done" : "failed")
+  return outcomes
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { mkdirSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { test } from "node:test"
 import {
   DAY,
@@ -71,7 +71,7 @@ test("a match arriving above the cursor does not redirect a deletion", () =>
       sandbox.writeSession(cwd, "first", userLine("needle one"), DAY)
       const path = sandbox.writeSession(
         cwd,
-        "22222222-2222-4222-8222-222222222222",
+        "second",
         userLine("needle two"),
         2 * DAY,
       )
@@ -104,12 +104,7 @@ test("a deletion waits until the session's title is known", () =>
     (sandbox) => {
       const cwd = join(sandbox.home, "work", "shelf")
       sandbox.register(cwd)
-      return writeSlowSession(
-        sandbox,
-        cwd,
-        "33333333-3333-4333-8333-333333333333",
-        "slow title",
-      )
+      return writeSlowSession(sandbox, cwd, "slow", "slow title")
     },
     async (terminal, sandbox, path) => {
       await terminal.waitFor((text) => text.includes("shelf"), "the list")
@@ -125,11 +120,47 @@ test("a deletion waits until the session's title is known", () =>
         60_000,
       )
       terminal.send("y")
-      await terminal.waitFor((text) => text.includes("press y again"), "warning")
+      await terminal.waitFor(
+        (text) => text.includes("active moments ago, y again"),
+        "the warning",
+      )
       assert.deepEqual(sandbox.calls("trash"), [])
       terminal.send("y")
-      await terminal.waitFor(() => sandbox.calls("trash").length > 0, "bin")
-      assert.deepEqual(sandbox.calls("trash"), [path])
+      await terminal.waitFor(() => sandbox.calls("trash").length > 1, "bin")
+      assert.deepEqual(sandbox.calls("trash"), [path, dirname(path)])
+    },
+  ))
+
+test("selected rows are deleted together, and memory outlives them", () =>
+  withApp(
+    (sandbox) => {
+      const [kept, emptied] = ["kept", "emptied"].map((name) => {
+        const cwd = join(sandbox.home, "work", name)
+        sandbox.register(cwd)
+        return cwd
+      })
+      const paths = ["a", "b"].map((id, i) =>
+        sandbox.writeSession(emptied, id, userLine(`needle ${id}`), DAY + i),
+      )
+      sandbox.writeSession(kept, "c", userLine("other"), 2 * DAY)
+      mkdirSync(join(sandbox.historyDir(emptied), "memory"))
+      writeFileSync(join(sandbox.historyDir(emptied), "memory", "m.md"), "mine")
+      return paths
+    },
+    async (terminal, sandbox, paths) => {
+      await terminal.waitFor((text) => text.includes("emptied"), "the list")
+      await terminal.press(" ")
+      await terminal.press("a")
+      assert.match(terminal.text(), /2 selected/)
+      await terminal.press(KEY.esc)
+      assert.doesNotMatch(terminal.text(), /selected/)
+      await steps(terminal, KEY.down, 1)
+      await terminal.press(` ${KEY.down} `)
+      await terminal.press("d")
+      assert.match(terminal.text(), /Delete 2 sessions\?/)
+      terminal.send("y")
+      await terminal.waitFor((text) => text.includes("delete all"), "the list")
+      assert.deepEqual(sandbox.calls("trash"), paths)
     },
   ))
 

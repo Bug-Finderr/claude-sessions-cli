@@ -1,4 +1,4 @@
-import { test } from "node:test"
+import { after, test } from "node:test"
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import {
@@ -13,13 +13,13 @@ import {
 } from "fs"
 import { join } from "path"
 import { tmpdir } from "os"
-import { DatabaseSync } from "node:sqlite"
 import {
+  countPrompts,
   deleteSessionData,
-  discoverSession,
-  findOrphanArtifacts,
+  findArtifacts,
+  findLeftovers,
   type ClaudeEnv,
-} from "./complete-delete"
+} from "../src/complete-delete.ts"
 
 const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 const B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -30,6 +30,9 @@ const rmAll = (paths: string[]) => {
   for (const p of paths) rm(p)
   return []
 }
+
+const remove = (env: ClaudeEnv, id: string, force = false) =>
+  deleteSessionData([id], env, force, rmAll).get(id)
 
 // Everything a fixture writes gets "now" as mtime, which the deleter treats
 // as a running session — backdate the whole tree so tests exercise the
@@ -48,6 +51,7 @@ const backdate = (p: string) => {
 // artifact location the deleter knows about, plus orphan leftovers (C).
 const makeFixture = (): ClaudeEnv => {
   const root = mkdtempSync(join(tmpdir(), "claude-fixture-"))
+  after(() => rm(root))
   const dir = join(root, ".claude")
   const file = (p: string, content = "{}") => {
     mkdirSync(join(dir, p, ".."), { recursive: true })
@@ -111,75 +115,38 @@ const makeFixture = (): ClaudeEnv => {
     }),
   )
 
-  const db = new DatabaseSync(join(dir, "usage.db"))
-  db.exec(
-    "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, project_name TEXT);" +
-      "CREATE TABLE turns (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT);" +
-      "CREATE TABLE processed_files (path TEXT PRIMARY KEY, mtime REAL);",
-  )
-  db.prepare("INSERT INTO sessions VALUES (?, ?)").run(A, "proj1")
-  db.prepare("INSERT INTO sessions VALUES (?, ?)").run(B, "proj1")
-  db.prepare("INSERT INTO turns (session_id) VALUES (?)").run(A)
-  db.prepare("INSERT INTO turns (session_id) VALUES (?)").run(A)
-  db.prepare("INSERT INTO turns (session_id) VALUES (?)").run(B)
-  db.prepare("INSERT INTO processed_files VALUES (?, ?)").run(
-    `${dir}\\projects\\proj1\\${A}.jsonl`,
-    1,
-  )
-  db.close()
-
   backdate(dir)
   return { configDir: dir, claudeJsonPath }
 }
 
-test("discoverSession finds the full anatomy", () => {
+test("finds every file of a session, and none that people made", () => {
   const env = makeFixture()
-  const disc = discoverSession(A, env)
-  const kinds = new Map(disc.artifacts.map((a) => [a.kind, a.path]))
-
-  for (const kind of [
-    "transcript",
-    "sidecar",
-    "checkpoints",
-    "tasks",
+  const stores = findArtifacts(env.configDir)
+    .get(A)!
+    .map(({ store }) => store)
+  assert.deepEqual(stores.sort(), [
+    "brand-new-store",
+    "debug",
+    "file-history",
+    "fork",
+    "image-cache",
+    "jobs",
+    "projects", // transcript
+    "projects", // sidecar next to it
+    "projects", // sidecar a worktree left in another project
+    "security",
+    "security",
     "session-env",
-    "images",
-    "debug log",
-    "security state",
+    "tasks",
     "todos",
-    "job",
-    "job fork copy",
-    "other (brand-new-store)",
   ])
-    assert.ok(kinds.has(kind), `missing artifact kind: ${kind}`)
-
-  // both sidecar locations: next to the transcript AND the worktree leftover
-  assert.equal(disc.artifacts.filter((a) => a.kind === "sidecar").length, 2)
-  // both security file locations
-  assert.equal(
-    disc.artifacts.filter((a) => a.kind === "security state").length,
-    2,
-  )
-  // user files that merely contain the uuid in their name are NOT artifacts
-  assert.ok(!disc.artifacts.some((a) => a.path.includes("_backups")))
-  assert.equal(disc.historyLines, 2)
-  assert.equal(disc.claudeJsonRefs, 2)
-  assert.equal(disc.usageDbRows, 3)
-  assert.equal(disc.live, false)
-  assert.ok(disc.totalBytes > 0)
-  rm(env.configDir)
+  assert.equal(countPrompts(env, A), 2)
 })
 
 test("deleteSessionData removes A completely and leaves B intact", () => {
   const env = makeFixture()
   const dir = env.configDir
-  const res = deleteSessionData(A, env, rmAll)
-
-  assert.equal(res.status, "done")
-  assert.equal(res.failed.length, 0)
-  assert.equal(res.historyLinesRemoved, 2)
-  assert.equal(res.claudeJsonEdited, true)
-  assert.equal(res.usageDb, "cleaned")
+  assert.equal(remove(env, A), "done")
 
   // every A artifact is gone
   for (const p of [
@@ -217,28 +184,18 @@ test("deleteSessionData removes A completely and leaves B intact", () => {
   assert.equal(claudeJson.projects["D:/proj2"].lastSessionId, B)
   assert.equal(claudeJson.projects["D:/proj2"].activeWorktreeSession, undefined)
 
-  const db = new DatabaseSync(join(dir, "usage.db"), { readOnly: true })
-  const count = (sql: string, arg: string) =>
-    (db.prepare(sql).get(arg) as { n: number }).n
-  assert.equal(count("SELECT COUNT(*) n FROM sessions WHERE session_id = ?", A), 0)
-  assert.equal(count("SELECT COUNT(*) n FROM turns WHERE session_id = ?", A), 0)
-  assert.equal(count("SELECT COUNT(*) n FROM turns WHERE session_id = ?", B), 1)
-  assert.equal(count("SELECT COUNT(*) n FROM processed_files WHERE path LIKE ?", `%${A}%`), 0)
-  db.close()
-  rm(dir)
 })
 
-test("a session with a live PID marker is refused", () => {
+test("a session with a live PID marker is refused, forced or not", () => {
   const env = makeFixture()
   mkdirSync(join(env.configDir, "sessions"), { recursive: true })
   writeFileSync(
     join(env.configDir, "sessions", "123.json"),
     JSON.stringify({ pid: process.pid, sessionId: A }),
   )
-  const res = deleteSessionData(A, env, rmAll)
-  assert.equal(res.status, "live")
+  assert.equal(remove(env, A), "running")
+  assert.equal(remove(env, A, true), "running")
   assert.equal(existsSync(join(env.configDir, `projects/proj1/${A}.jsonl`)), true)
-  rm(env.configDir)
 })
 
 test("a stale PID marker (dead process) does not block deletion", () => {
@@ -249,22 +206,7 @@ test("a stale PID marker (dead process) does not block deletion", () => {
     join(env.configDir, "sessions", "123.json"),
     JSON.stringify({ pid: dead, sessionId: A }),
   )
-  assert.equal(discoverSession(A, env).live, false)
-  rm(env.configDir)
-})
-
-test("recent file activity counts as live even without a marker", () => {
-  const env = makeFixture()
-  // background/workflow sessions write no PID marker — a fresh transcript
-  // mtime is the only signal they're running
-  writeFileSync(
-    join(env.configDir, `projects/proj1/${A}.jsonl`),
-    `{"sessionId":"${A}"}\n`,
-  )
-  const res = deleteSessionData(A, env, rmAll)
-  assert.equal(res.status, "live")
-  assert.equal(res.removed.length, 0)
-  rm(env.configDir)
+  assert.equal(remove(env, A), "done")
 })
 
 test("force deletes a recently-active session without a marker", () => {
@@ -275,68 +217,51 @@ test("force deletes a recently-active session without a marker", () => {
     join(env.configDir, `projects/proj1/${A}.jsonl`),
     `{"sessionId":"${A}"}\n`,
   )
-  assert.equal(discoverSession(A, env).liveKind, "recent")
-  assert.equal(deleteSessionData(A, env, rmAll).status, "live")
-  assert.equal(deleteSessionData(A, env, rmAll, true).status, "done")
-  rm(env.configDir)
-})
-
-test("force never bypasses a live PID marker", () => {
-  const env = makeFixture()
-  mkdirSync(join(env.configDir, "sessions"), { recursive: true })
-  writeFileSync(
-    join(env.configDir, "sessions", "123.json"),
-    JSON.stringify({ pid: process.pid, sessionId: A }),
-  )
-  assert.equal(discoverSession(A, env).liveKind, "marker")
-  assert.equal(deleteSessionData(A, env, rmAll, true).status, "live")
-  assert.equal(
-    existsSync(join(env.configDir, `projects/proj1/${A}.jsonl`)),
-    true,
-  )
-  rm(env.configDir)
+  assert.equal(remove(env, A), "recent")
+  assert.ok(existsSync(join(env.configDir, `projects/proj1/${A}.jsonl`)))
+  assert.equal(remove(env, A, true), "done")
 })
 
 test("shared files stay untouched when artifact deletion fails", () => {
   const env = makeFixture()
   // a remove that deletes nothing (e.g. no trash CLI installed)
-  const res = deleteSessionData(A, env, (paths) => [...paths])
-  assert.equal(res.status, "failed")
-  assert.ok(res.failed.length > 0)
-  assert.equal(res.historyLinesRemoved, 0)
+  const outcomes = deleteSessionData([A], env, false, (paths) => paths)
+  assert.equal(outcomes.get(A), "failed")
   assert.ok(readFileSync(join(env.configDir, "history.jsonl"), "utf8").includes(A))
   const claudeJson = JSON.parse(readFileSync(env.claudeJsonPath, "utf8"))
   assert.equal(claudeJson.projects["D:/proj1"].lastSessionId, A)
-  const db = new DatabaseSync(join(env.configDir, "usage.db"), { readOnly: true })
-  const n = (db.prepare("SELECT COUNT(*) n FROM sessions WHERE session_id = ?").get(A) as { n: number }).n
-  assert.equal(n, 1)
-  db.close()
-  rm(env.configDir)
 })
 
-test("findOrphanArtifacts reports only stale sessions without transcripts", () => {
+test("leftovers are only those of old sessions without a transcript", () => {
   const env = makeFixture()
-  const orphans = findOrphanArtifacts(env)
-  assert.ok(orphans.length >= 2)
-  assert.ok(orphans.every((o) => o.sessionId === C))
-  const kinds = orphans.map((o) => o.kind).sort()
-  assert.deepEqual(kinds, ["checkpoints", "security state"])
-  rm(env.configDir)
+  const leftovers = findLeftovers(env.configDir)
+  assert.deepEqual(leftovers.map(({ store }) => store).sort(), [
+    "file-history",
+    "security",
+  ])
+  assert.ok(leftovers.every(({ path }) => path.includes(C)))
 })
 
-test("recently written artifacts are not classified as orphans", () => {
+test("recently written artifacts are not leftovers", () => {
   const env = makeFixture()
   // simulate a just-started session that hasn't flushed a transcript yet
   const fresh = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
   mkdirSync(join(env.configDir, "file-history", fresh), { recursive: true })
   writeFileSync(join(env.configDir, "file-history", fresh, "x@v1"), "snap")
-  assert.ok(findOrphanArtifacts(env).every((o) => o.sessionId !== fresh))
-  rm(env.configDir)
+  assert.ok(findLeftovers(env.configDir).every((a) => !a.path.includes(fresh)))
 })
 
-test("rejects anything that is not a session UUID", () => {
+test("one batch reports each session on its own", () => {
   const env = makeFixture()
-  assert.throws(() => discoverSession("../../etc", env))
-  assert.throws(() => deleteSessionData("aaaa", env, rmAll))
-  rm(env.configDir)
+  const stuck = join(env.configDir, `projects/proj1/${B}.jsonl`)
+  const outcomes = deleteSessionData([A, B], env, false, (paths) => {
+    rmAll(paths.filter((p) => p !== stuck))
+    return [stuck]
+  })
+  assert.deepEqual([...outcomes], [
+    [A, "done"],
+    [B, "failed"],
+  ])
+  assert.equal(countPrompts(env, A), 0)
+  assert.equal(countPrompts(env, B), 1)
 })

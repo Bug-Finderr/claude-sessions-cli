@@ -10,12 +10,7 @@ import {
   toggleCleanRow,
 } from "../src/clean.ts"
 
-const item = (id, reason, execute = () => {}) => ({
-  id,
-  label: id,
-  reason,
-  execute,
-})
+const item = (id, reason) => ({ id, label: id, reason, trash: [] })
 const ids = (items) => items.map(({ id }) => id)
 
 test("toggles the row under the cursor: one entry, or a whole group", () => {
@@ -48,15 +43,16 @@ test("the cursor stays within the rows", () => {
 })
 
 test("removes only what was chosen and still qualifies", async () => {
-  const removed = []
-  const tracked = (id) => item(id, "ghost", () => removed.push(id))
-  const broken = item("broken", "ghost", () => {
-    throw new Error("no")
-  })
-  const result = await runClean(
-    [tracked("chosen"), tracked("revived"), broken],
-    async () => [broken, tracked("not chosen"), tracked("chosen")],
+  const [chosen, revived, other] = ["a", "b", "c"].map((id) => item(id, "ghost"))
+  let removed
+  const failed = await runClean(
+    [chosen, revived],
+    async () => [other, chosen],
+    (items) => {
+      removed = ids(items)
+      return 1
+    },
   )
-  assert.deepEqual(removed, ["chosen"])
-  assert.equal(result.failed, 1)
+  assert.deepEqual(removed, ["a"])
+  assert.equal(failed, 1)
 })

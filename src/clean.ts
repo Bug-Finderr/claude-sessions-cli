@@ -2,7 +2,9 @@ export type CleanItem = {
   id: string
   label: string
   reason: string
-  execute: () => void
+  trash: string[]
+  // The path whose entry leaves .claude.json.
+  forget?: string
 }
 
 export type CleanRow =
@@ -13,15 +15,13 @@ export type CleanRow =
 // cannot change what gets removed.
 export type CleanState = { cursor: number; selected: ReadonlySet<string> }
 
-export const cleanRows = (items: CleanItem[]): CleanRow[] => {
-  const groups = new Map<string, CleanItem[]>()
-  for (const item of items)
-    groups.set(item.reason, [...(groups.get(item.reason) ?? []), item])
-  return [...groups].flatMap(([reason, members]): CleanRow[] => [
-    { kind: "group", reason, ids: members.map((item) => item.id) },
-    ...members.map((item): CleanRow => ({ kind: "item", item })),
-  ])
-}
+export const cleanRows = (items: CleanItem[]): CleanRow[] =>
+  [...Map.groupBy(items, (item) => item.reason)].flatMap(
+    ([reason, members]): CleanRow[] => [
+      { kind: "group", reason, ids: members.map((item) => item.id) },
+      ...members.map((item): CleanRow => ({ kind: "item", item })),
+    ],
+  )
 
 export const initialCleanState = (items: CleanItem[]): CleanState => ({
   cursor: 0,
@@ -37,15 +37,19 @@ export const moveClean = (
   cursor: Math.max(0, Math.min(rows.length - 1, state.cursor + delta)),
 })
 
-const toggleIds = (state: CleanState, ids: string[]): CleanState => {
-  const selected = new Set(state.selected)
+export const toggleAll = (selected: ReadonlySet<string>, ids: string[]) => {
+  const next = new Set(selected)
   const remove = ids.every((id) => selected.has(id))
-  for (const id of ids) {
-    if (remove) selected.delete(id)
-    else selected.add(id)
-  }
-  return { ...state, selected }
+  for (const id of ids)
+    if (remove) next.delete(id)
+    else next.add(id)
+  return next
 }
+
+const toggleIds = (state: CleanState, ids: string[]): CleanState => ({
+  ...state,
+  selected: toggleAll(state.selected, ids),
+})
 
 export const toggleCleanRow = (
   state: CleanState,
@@ -73,16 +77,8 @@ export const selectedCleanItems = (state: CleanState, items: CleanItem[]) =>
 export const runClean = async (
   chosen: CleanItem[],
   rescan: () => Promise<CleanItem[]>,
-): Promise<{ failed: number }> => {
+  remove: (items: CleanItem[]) => number,
+): Promise<number> => {
   const ids = new Set(chosen.map((item) => item.id))
-  let failed = 0
-  for (const item of await rescan()) {
-    if (!ids.has(item.id)) continue
-    try {
-      item.execute()
-    } catch {
-      failed++
-    }
-  }
-  return { failed }
+  return remove((await rescan()).filter((item) => ids.has(item.id)))
 }
