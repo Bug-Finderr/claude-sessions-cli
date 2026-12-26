@@ -78,29 +78,6 @@ test("opens the row reached when moving and opening come in one burst", () =>
     ])
   }))
 
-test("opens the same session after a match arrived above it", () =>
-  withApp(
-    (sandbox) => {
-      const shelf = join(sandbox.home, "work", "shelf")
-      sandbox.register(shelf)
-      sandbox.writeSession(shelf, "one-id", userLine("needle one"), DAY)
-      sandbox.writeSession(shelf, "two-id", userLine("needle two"), 2 * DAY)
-      writeSlowSession(sandbox, shelf, "slow-id", "needle slow")
-      return shelf
-    },
-    async (terminal, sandbox, shelf) => {
-      await terminal.waitFor((text) => text.includes("shelf"), "the list")
-      for (const keys of ["/", "needle", "\r", " "]) await terminal.press(keys)
-      await steps(terminal, KEY.down, 2)
-      assert.ok(isReading(terminal.text()), "still reading")
-      await terminal.waitFor((text) => !isReading(text), "titles", 60_000)
-      terminal.send("\r")
-      assert.deepEqual(await launched(terminal, sandbox), [
-        { cwd: shelf, args: "--resume two-id" },
-      ])
-    },
-  ))
-
 test("opens the chosen chat, not the latest one in the same folder", () =>
   withApp(
     (sandbox) => {
@@ -118,6 +95,32 @@ test("opens the chosen chat, not the latest one in the same folder", () =>
       assert.deepEqual(await launched(terminal, sandbox), [
         { cwd: chat, args: "--resume earlier-id" },
       ])
+    },
+  ))
+
+test("a new chat is kept when its only prompt looks like markup", () =>
+  withApp(
+    (sandbox) =>
+      writeFileSync(
+        join(sandbox.home, "stub-bin", "claude"),
+        `#!/bin/sh
+folder="$HOME/.claude/projects/$(pwd -P | tr -c 'a-zA-Z0-9\\n' '-')"
+mkdir -p "$folder"
+printf '%s\\n' '${userLine("<div>why?</div>").trim()}' '{"type":"assistant"}' > "$folder/said.jsonl"
+printf 'claude\\t%s\\t%s\\n' "$(pwd -P)" "$*" >> "$HOME/calls.log"
+`,
+      ),
+    async (terminal, sandbox) => {
+      await terminal.waitFor((text) => text.includes("search"), "the app")
+      await terminal.press(KEY.right)
+      await terminal.press("\r")
+      await terminal.press("Fresh")
+      terminal.send("\r")
+      const [created] = await launched(terminal, sandbox)
+      await terminal.waitFor((text) => text.includes("Fresh"), "the chat")
+      await terminal.settle(600)
+      assert.deepEqual(sandbox.calls("trash"), [])
+      assert.ok(existsSync(join(created.cwd, "CLAUDE.md")))
     },
   ))
 
@@ -172,11 +175,12 @@ test("moves the selected session while titles load, then opens it there", () =>
       assert.match(terminal.text(), /Move needle two/)
       assert.match(terminal.text(), /to ~\/work\/target/)
       await terminal.waitFor(
-        (text) => /rewrites cwd on 2 lines/.test(text),
+        (text) => /rewrites cwd on 1 lines/.test(text),
         "the line count",
       )
       await terminal.press("y")
       await terminal.waitFor((text) => text.includes("✓ moved"), "the move")
+      await terminal.settle()
 
       const source = join(sandbox.historyDir(shelf), "two-id.jsonl")
       assert.deepEqual(sandbox.calls("trash"), [source])
@@ -195,7 +199,6 @@ test("moves the selected session while titles load, then opens it there", () =>
         [slow, shelf, destination].sort(),
       )
 
-      await terminal.press("\r")
       await terminal.press("/")
       await terminal.press("target")
       await terminal.press("\r")

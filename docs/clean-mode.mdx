@@ -33,11 +33,12 @@ left alone, and so is a history folder that two registered paths share.
 
 ## 🔍 What it finds
 
-| Type             | Meaning                                                                  | Action                       |
-| ---------------- | ------------------------------------------------------------------------ | ---------------------------- |
-| ghost            | In `~/.claude.json` but the project directory no longer exists           | Remove from `~/.claude.json` |
-| no history       | In `~/.claude.json` with no conversation history                         | Remove from `~/.claude.json` |
-| orphaned history | History in `~/.claude/projects/` with no matching `~/.claude.json` entry | Trash the history folder     |
+| Type                       | Meaning                                              | Action                                                    |
+| -------------------------- | ---------------------------------------------------- | --------------------------------------------------------- |
+| ghost                      | The directory is gone, and no settings are kept      | Remove from `~/.claude.json`, trash the empty history     |
+| no history                 | In `~/.claude.json` without history or settings      | Remove from `~/.claude.json`, trash the empty history     |
+| orphaned history           | An empty history folder without an entry             | Trash the folder                                          |
+| orphaned session artifacts | Checkpoints and other files whose transcript is gone | Trash them                                                |
 
-Orphaned history folders are moved to the trash rather than permanently deleted,
-so they can be recovered if needed.
+A history folder that still holds sessions, project memory or your own files is
+never offered. Delete such sessions from the list, with `d`.

@@ -4,18 +4,12 @@ import {
   cleanRows,
   initialCleanState,
   moveClean,
-  runClean,
   selectedCleanItems,
   toggleAllClean,
   toggleCleanRow,
 } from "../src/clean.ts"
 
-const item = (id, reason, execute = () => {}) => ({
-  id,
-  label: id,
-  reason,
-  execute,
-})
+const item = (id, reason) => ({ id, label: id, reason, trash: [] })
 const ids = (items) => items.map(({ id }) => id)
 
 test("toggles the row under the cursor: one entry, or a whole group", () => {
@@ -45,18 +39,4 @@ test("the cursor stays within the rows", () => {
   const state = initialCleanState(items)
   assert.equal(moveClean(state, rows, -5).cursor, 0)
   assert.equal(moveClean(state, rows, 5).cursor, 1)
-})
-
-test("removes only what was chosen and still qualifies", async () => {
-  const removed = []
-  const tracked = (id) => item(id, "ghost", () => removed.push(id))
-  const broken = item("broken", "ghost", () => {
-    throw new Error("no")
-  })
-  const result = await runClean(
-    [tracked("chosen"), tracked("revived"), broken],
-    async () => [broken, tracked("not chosen"), tracked("chosen")],
-  )
-  assert.deepEqual(removed, ["chosen"])
-  assert.equal(result.failed, 1)
 })

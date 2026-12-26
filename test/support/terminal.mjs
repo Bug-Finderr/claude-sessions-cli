@@ -89,7 +89,7 @@ const createScreen = (rows) => {
 
 export const openTerminal = ({
   sandbox,
-  args = ["--no-banner"],
+  args = [],
   rows = 30,
   columns = 100,
   bin = DEFAULT_BIN,

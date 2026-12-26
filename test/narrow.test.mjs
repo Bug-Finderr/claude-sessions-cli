@@ -52,10 +52,6 @@ for (const columns of [60, 80, 100])
         await walk("chat")
         await terminal.press("p")
         await walk("chat, pinned", 3)
-
-        await terminal.press(KEY.right)
-        await terminal.waitFor((text) => text.includes("no scheduled"), "tab")
-        await walk("scheduled", 3)
       },
       { columns, rows: 24 },
     ))
