@@ -23,7 +23,6 @@
     "dev": "tsx src/index.tsx",
     "build": "tsup",
     "build:watch": "tsup --watch",
-    "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
     "prepare": "npm run build",
     "test": "node --import tsx --test test/*.test.*"

@@ -1,3 +1,5 @@
+import { findCleanItems, removeCleanItems } from "./sessions"
+
 export type CleanItem = {
   id: string
   label: string
@@ -7,25 +9,26 @@ export type CleanItem = {
   forget?: string
 }
 
-export type CleanRow =
-  | { kind: "group"; reason: string; ids: string[] }
-  | { kind: "item"; item: CleanItem }
+// One item, or the heading of all that share a reason.
+export type CleanRow = { reason: string; ids: string[]; item?: CleanItem }
 
 // Selection is held by id, never by position: what scrolls or moves on screen
 // cannot change what gets removed.
 export type CleanState = { cursor: number; selected: ReadonlySet<string> }
 
+const idsOf = (items: CleanItem[]) => items.map((item) => item.id)
+
 export const cleanRows = (items: CleanItem[]): CleanRow[] =>
   [...Map.groupBy(items, (item) => item.reason)].flatMap(
-    ([reason, members]): CleanRow[] => [
-      { kind: "group", reason, ids: members.map((item) => item.id) },
-      ...members.map((item): CleanRow => ({ kind: "item", item })),
+    ([reason, members]) => [
+      { reason, ids: idsOf(members) },
+      ...members.map((item) => ({ reason, ids: [item.id], item })),
     ],
   )
 
 export const initialCleanState = (items: CleanItem[]): CleanState => ({
   cursor: 0,
-  selected: new Set(items.map((item) => item.id)),
+  selected: new Set(idsOf(items)),
 })
 
 export const moveClean = (
@@ -46,39 +49,30 @@ export const toggleAll = (selected: ReadonlySet<string>, ids: string[]) => {
   return next
 }
 
-const toggleIds = (state: CleanState, ids: string[]): CleanState => ({
-  ...state,
-  selected: toggleAll(state.selected, ids),
-})
-
 export const toggleCleanRow = (
   state: CleanState,
   rows: CleanRow[],
-): CleanState => {
-  const row = rows[state.cursor]
-  if (!row) return state
-  return toggleIds(state, row.kind === "group" ? row.ids : [row.item.id])
-}
+): CleanState => ({
+  ...state,
+  selected: toggleAll(state.selected, rows[state.cursor]?.ids ?? []),
+})
 
 export const toggleAllClean = (
   state: CleanState,
   items: CleanItem[],
-): CleanState =>
-  toggleIds(
-    state,
-    items.map((item) => item.id),
-  )
+): CleanState => ({
+  ...state,
+  selected: toggleAll(state.selected, idsOf(items)),
+})
 
 export const selectedCleanItems = (state: CleanState, items: CleanItem[]) =>
   items.filter((item) => state.selected.has(item.id))
 
 // Time passes between the scan and the confirmation, and a project can come back
 // to life meanwhile. Only what was chosen and still qualifies is removed.
-export const runClean = async (
-  chosen: CleanItem[],
-  rescan: () => Promise<CleanItem[]>,
-  remove: (items: CleanItem[]) => number,
-): Promise<number> => {
-  const ids = new Set(chosen.map((item) => item.id))
-  return remove((await rescan()).filter((item) => ids.has(item.id)))
+export const runClean = async (chosen: CleanItem[]) => {
+  const ids = new Set(idsOf(chosen))
+  return removeCleanItems(
+    (await findCleanItems()).filter((item) => ids.has(item.id)),
+  )
 }

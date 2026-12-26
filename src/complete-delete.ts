@@ -73,21 +73,14 @@ export const readJson = (path: string): any => {
 export const findArtifacts = (dir: string): Map<string, Artifact[]> => {
   const found = new Map<string, Artifact[]>()
   const add = (id: string | undefined, store: string, path: string) => {
-    if (!id) return
-    const artifacts = found.get(id)
-    if (artifacts) artifacts.push({ path, store })
-    else found.set(id, [{ path, store }])
+    if (id) found.set(id, [...(found.get(id) ?? []), { path, store }])
   }
 
   const projects = join(dir, "projects")
   for (const project of list(projects))
     for (const name of list(projects, project))
       if (name.endsWith(".jsonl") || UUID_RE.test(name))
-        add(
-          name.replace(/\.jsonl$/, ""),
-          "projects",
-          join(projects, project, name),
-        )
+        add(basename(name, ".jsonl"), "projects", join(projects, project, name))
 
   for (const name of list(dir, "jobs")) {
     const job = join(dir, "jobs", name)
@@ -127,21 +120,6 @@ export const runningSessions = (dir: string) =>
       .map((marker) => marker.sessionId),
   )
 
-const statsOf = (path: string): { bytes: number; newest: number } => {
-  const stat = statSync(path, { throwIfNoEntry: false })
-  if (!stat) return { bytes: 0, newest: 0 }
-  if (!stat.isDirectory()) return { bytes: stat.size, newest: stat.mtimeMs }
-  return list(path)
-    .map((name) => statsOf(join(path, name)))
-    .reduce(
-      (sum, { bytes, newest }) => ({
-        bytes: sum.bytes + bytes,
-        newest: Math.max(sum.newest, newest),
-      }),
-      { bytes: 0, newest: stat.mtimeMs },
-    )
-}
-
 export const formatBytes = (bytes: number) => {
   const units = ["B", "KB", "MB", "GB"]
   let i = 0
@@ -150,11 +128,18 @@ export const formatBytes = (bytes: number) => {
 }
 
 export const inspectArtifacts = (artifacts: Artifact[]) => {
-  const stats = artifacts.map(({ path }) => statsOf(path))
-  return {
-    bytes: stats.reduce((sum, { bytes }) => sum + bytes, 0),
-    isRecent: stats.some(({ newest }) => newest > Date.now() - RECENT_MS),
+  let bytes = 0
+  let newest = 0
+  const visit = (path: string) => {
+    const stat = statSync(path, { throwIfNoEntry: false })
+    if (!stat) return
+    newest = Math.max(newest, stat.mtimeMs)
+    if (stat.isDirectory())
+      for (const name of list(path)) visit(join(path, name))
+    else bytes += stat.size
   }
+  for (const { path } of artifacts) visit(path)
+  return { bytes, isRecent: newest > Date.now() - RECENT_MS }
 }
 
 // What sessions without a transcript left behind.
@@ -173,13 +158,13 @@ export const findLeftovers = (dir: string): Artifact[] => {
     })
 }
 
+const existing = (paths: string[]) => paths.filter((path) => existsSync(path))
+
 const RECYCLE = `
 Add-Type -AssemblyName Microsoft.VisualBasic
 foreach ($t in ($input | ConvertFrom-Json)) {
-  try {
-    if (Test-Path -LiteralPath $t -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($t, 'OnlyErrorDialogs', 'SendToRecycleBin') }
-    else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($t, 'OnlyErrorDialogs', 'SendToRecycleBin') }
-  } catch {}
+  $delete = if (Test-Path -LiteralPath $t -PathType Container) { 'DeleteDirectory' } else { 'DeleteFile' }
+  try { [Microsoft.VisualBasic.FileIO.FileSystem]::$delete($t, 'OnlyErrorDialogs', 'SendToRecycleBin') } catch {}
 }`
 
 const recycle = (paths: string[]) =>
@@ -210,23 +195,21 @@ const isTooLong = (path: string) => {
 const recycleTogether = (paths: string[], root: string) => {
   const folder = mkdtempSync(join(dirname(root), "deleted-"))
   const moved: [from: string, to: string][] = []
-  const stuck: string[] = []
   for (const from of paths)
     try {
       const parent = join(folder, basename(dirname(from)).slice(-20))
       const to = join(parent, basename(from))
-      if (existsSync(to)) throw new Error("taken")
-      if (!existsSync(parent)) mkdirSync(parent)
+      if (existsSync(to)) continue
+      mkdirSync(parent, { recursive: true })
       renameSync(from, to)
       moved.push([from, to])
-      if (!isTooLong(to)) continue
-      renameSync(to, from)
-      moved.pop()
-      stuck.push(from)
-    } catch {
-      stuck.push(from)
-    }
-  recycle([folder, ...stuck])
+      if (isTooLong(to)) {
+        renameSync(to, from)
+        moved.pop()
+      }
+    } catch {}
+  // Whatever could not be moved goes on its own.
+  recycle([folder, ...existing(paths)])
   if (!existsSync(folder)) return
   for (const [from, to] of moved.reverse()) renameSync(to, from)
   rmSync(folder, { recursive: true })
@@ -234,16 +217,16 @@ const recycleTogether = (paths: string[], root: string) => {
 
 // Moves paths to the OS trash and returns the ones still on disk.
 export const trashPaths = (paths: string[], root?: string): string[] => {
-  const left = () => paths.filter((path) => existsSync(path))
-  if (!left().length) return []
+  const found = existing(paths)
+  if (!found.length) return []
   if (process.platform !== "win32") {
-    spawnSync("trash", paths)
+    spawnSync("trash", found)
     // One bad path can stop the rest.
-    for (const path of left()) spawnSync("trash", [path])
-  } else if (root && (paths.length > 20 || paths.some(isTooLong)))
-    recycleTogether(paths, root)
-  else recycle(left())
-  return left()
+    for (const path of existing(found)) spawnSync("trash", [path])
+  } else if (root && (found.length > 20 || found.some(isTooLong)))
+    recycleTogether(found, root)
+  else recycle(found)
+  return existing(found)
 }
 
 const LOCK_STALE_MS = 10_000
@@ -329,27 +312,23 @@ export const deleteSessionData = (
   const artifacts = findArtifacts(env.configDir)
   const running = runningSessions(env.configDir)
   const outcomes = new Map<string, DeleteOutcome>()
-  const doomed = new Map<string, string[]>()
-  for (const id of ids) {
-    const own = artifacts.get(id) ?? []
+  const doomed: string[] = []
+  for (const id of new Set(ids))
     if (running.has(id)) outcomes.set(id, "running")
-    else if (!force && inspectArtifacts(own).isRecent)
+    else if (!force && inspectArtifacts(artifacts.get(id) ?? []).isRecent)
       outcomes.set(id, "recent")
-    else
-      doomed.set(
-        id,
-        own.map(({ path }) => path),
-      )
-  }
+    else doomed.push(id)
 
-  const left = new Set(remove([...doomed.values()].flat(), env.configDir))
-  const gone = [...doomed.keys()].filter(
-    (id) => !doomed.get(id)!.some((path) => left.has(path)),
+  const pathsOf = (id: string) =>
+    artifacts.get(id)?.map(({ path }) => path) ?? []
+  const left = new Set(remove(doomed.flatMap(pathsOf), env.configDir))
+  const gone = doomed.filter(
+    (id) => !pathsOf(id).some((path) => left.has(path)),
   )
   // Only once the files are gone: a session that is still there keeps its
   // prompt history.
   const isForgotten = !gone.length || forgetSessions(env, gone)
-  for (const id of doomed.keys())
+  for (const id of doomed)
     outcomes.set(id, isForgotten && gone.includes(id) ? "done" : "failed")
   return outcomes
 }

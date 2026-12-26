@@ -13,7 +13,6 @@ const MAX_PROMPT_LINES = 200
 const MAX_PROMPT_LINE_BYTES = 32 * 1024 * 1024
 const CONCURRENT_READS = 6
 const NEWLINE = 0x0a
-const SPACE = 0x20
 // Quotes included: inside another JSON string they are escaped, so a transcript
 // that merely talks about titles does not match.
 const TITLE_MARKER = Buffer.from('-title"')
@@ -47,24 +46,20 @@ const textOf = (content: unknown): string => {
     .trim()
 }
 
-const promptOf = (line: Buffer): string | undefined => {
-  if (!line.includes(USER_MARKER)) return undefined
+const promptOf = (line: Buffer) => {
+  if (!line.includes(USER_MARKER)) return ""
   const entry = parseLine(line)
   if (entry?.type !== "user" || entry.isMeta || entry.isCompactSummary)
-    return undefined
+    return ""
   const text = textOf(entry.message?.content)
-  return !text || text.startsWith("<") || text.includes("tool_use_id")
-    ? undefined
-    : normaliseSessionText(text)
+  return text.startsWith("<") ? "" : normaliseSessionText(text)
 }
 
 const readAt = async (file: FileHandle, start: number, length: number) => {
-  const { buffer, bytesRead } = await file.read(
-    Buffer.allocUnsafe(length),
-    0,
-    length,
-    start,
-  )
+  const { buffer, bytesRead } = await file.read({
+    buffer: Buffer.allocUnsafe(length),
+    position: start,
+  })
   return buffer.subarray(0, bytesRead)
 }
 
@@ -75,7 +70,7 @@ const readPrompt = async (file: FileHandle): Promise<string> => {
   let chunkSize = HEAD_CHUNK
   while (true) {
     const chunk = await readAt(file, position, chunkSize)
-    const atEnd = chunk.length === 0
+    const atEnd = !chunk.length
     position += chunk.length
     // Doubling keeps a single very long line from being copied over and over.
     chunkSize *= 2
@@ -85,12 +80,10 @@ const readPrompt = async (file: FileHandle): Promise<string> => {
       const newline = pending.indexOf(NEWLINE, from)
       if (newline === -1 && !atEnd) break
       const end = newline === -1 ? pending.length : newline
-      const line = pending.subarray(from, end)
-      from = end + 1
-      if (!line.some((byte) => byte > SPACE)) continue
       if (++seen > MAX_PROMPT_LINES) return ""
-      const prompt = promptOf(line)
-      if (prompt !== undefined) return prompt
+      const prompt = promptOf(pending.subarray(from, end))
+      if (prompt) return prompt
+      from = end + 1
     }
     if (atEnd) return ""
     pending = pending.subarray(from)
@@ -160,16 +153,12 @@ export const readPromptFrom = async (path: string): Promise<string> => {
   return await readPrompt(file)
 }
 
-const known = new Map<string, TranscriptFile & { meta: TranscriptMeta }>()
+const known = new Map<string, TranscriptMeta>()
 
-export const knownMeta = ({
-  path,
-  mtime,
-  size,
-}: TranscriptFile): TranscriptMeta | undefined => {
-  const entry = known.get(path)
-  return entry?.mtime === mtime && entry.size === size ? entry.meta : undefined
-}
+const versionOf = ({ path, mtime, size }: TranscriptFile) =>
+  [path, mtime, size].join()
+
+export const knownMeta = (file: TranscriptFile) => known.get(versionOf(file))
 
 // Never rejects: an unreadable transcript simply has no title and no prompt.
 export const readMetas = async (
@@ -185,7 +174,7 @@ export const readMetas = async (
         prompt: "",
       }))
       if (isStale()) return
-      known.set(file.path, { ...file, meta })
+      known.set(versionOf(file), meta)
       onRead()
     }
   }

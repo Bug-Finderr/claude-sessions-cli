@@ -42,7 +42,6 @@ import {
   moveSession,
   named,
   previewDeletion,
-  removeCleanItems,
   removeSessionLabel,
   saveSessionLabel,
   saveSessionTag,
@@ -65,9 +64,10 @@ const ICON_CHAT = "󰭹"
 const ICON_CODE = ""
 
 const SEL_COLOR = "#FF8C00"
-// Rows taken around each list, plus one spare: a frame as tall as the terminal
-// makes Ink clear the whole screen on every update.
+// Rows taken around each list, plus one spare: Ink clears the whole screen when
+// a frame fills the terminal, or stops filling it.
 const HEADER_ROWS = 8
+const LIST_CHROME_ROWS = 11
 const CLEAN_CHROME_ROWS = 7
 const FILL_INTERVAL = 80
 const FOLDER_OPENER =
@@ -80,6 +80,10 @@ const TABS = [
   { id: "code", label: "Code", icon: ICON_CODE },
   { id: "chat", label: "Chat", icon: ICON_CHAT },
 ] as const
+
+// The rows around the folders when choosing where to move a session.
+const PARENT = "../"
+const OTHER_PATH = "+ New folder or other path…"
 
 type Tab = (typeof TABS)[number]["id"]
 type CodeFilter = "all" | "named"
@@ -96,20 +100,16 @@ type DisplayItem =
       isOpen: boolean
     }
 
-let pendingAction: { dir: string; sessionId?: string; name?: string } | null =
-  null
+type Launch = { dir: string; sessionId?: string; name?: string }
+let pendingLaunch: Launch | undefined
 let savedTab: Tab = "code"
 
-const windowed = <T,>(
-  arr: T[],
-  cursor: number,
-  height: number,
-): { start: number; items: T[] } => {
-  const start = Math.max(
-    0,
-    Math.min(cursor - Math.floor(height / 2), Math.max(0, arr.length - height)),
-  )
-  return { start, items: arr.slice(start, start + height) }
+const clamp = (n: number, low: number, high: number) =>
+  Math.max(low, Math.min(high, n))
+
+const windowed = <T,>(rows: T[], cursor: number, height: number) => {
+  const start = clamp(cursor - Math.floor(height / 2), 0, rows.length - height)
+  return { start, items: rows.slice(start, start + height) }
 }
 
 const itemKey = (item?: DisplayItem) =>
@@ -203,15 +203,31 @@ const Hint = ({ pairs }: { pairs: HintPair[] }) => {
   const { columns } = useWindowSize()
   return (
     <Box gap={HINT_GAP}>
-      {fitHints([...new Map(pairs)], columns - CONTENT_PADDING).map(([key, desc]) => (
-        <Box key={key} gap={1}>
-          <Text color="white">{key}</Text>
-          <Text dimColor>{desc}</Text>
-        </Box>
-      ))}
+      {fitHints([...new Map(pairs)], columns - CONTENT_PADDING).map(
+        ([key, desc]) => (
+          <Box key={key} gap={1}>
+            <Text color="white">{key}</Text>
+            <Text dimColor>{desc}</Text>
+          </Box>
+        ),
+      )}
     </Box>
   )
 }
+
+const Pointer = ({
+  sel,
+  color = "green",
+}: {
+  sel: boolean
+  color?: string
+}) => <Text color={color}>{sel ? "›" : " "}</Text>
+
+const Ago = ({ session }: { session: Session }) => (
+  <Box flexShrink={0} minWidth={9} justifyContent="flex-end">
+    <Text dimColor>{session.ago}</Text>
+  </Box>
+)
 
 const count = (n: number, one: string, many = `${one}s`) =>
   `${n} ${n === 1 ? one : many}`
@@ -280,7 +296,7 @@ const CleanList = ({
   onConfirm: (selected: CleanItem[]) => void
   onCancel: () => void
 }) => {
-  const rows = useMemo(() => cleanRows(items), [items])
+  const rows = cleanRows(items)
   const [state, setState] = useState(() => initialCleanState(items))
   // Keys can arrive faster than renders; each one must see the last one's effect.
   const latest = useRef(state)
@@ -325,32 +341,31 @@ const CleanList = ({
         )}
       </Box>
       <Box flexDirection="column" marginTop={1}>
-        {visible.map((row, vi) => {
+        {visible.map(({ reason, ids, item }, vi) => {
           const sel = start + vi === state.cursor
-          const isGroup = row.kind === "group"
-          const ids = isGroup ? row.ids : [row.item.id]
-          const reason = isGroup ? row.reason : row.item.reason
           const checked = ids.filter((id) => state.selected.has(id)).length
-          const mark =
-            checked === 0 ? "[ ]" : checked === ids.length ? "[x]" : "[-]"
+          const mark = !checked ? "[ ]" : checked === ids.length ? "[x]" : "[-]"
           const color = checked ? (REASON_COLOR[reason] ?? "white") : "gray"
           return (
-            <Box key={isGroup ? `group:${reason}` : row.item.id} gap={1}>
-              <Text color={sel ? "cyan" : "gray"}>{sel ? "›" : " "}</Text>
-              <Box flexShrink={0} paddingLeft={isGroup ? 0 : 2}>
+            <Box key={item?.id ?? reason} gap={1}>
+              <Pointer sel={sel} color="cyan" />
+              <Box flexShrink={0} paddingLeft={item ? 2 : 0}>
                 <Text color={color}>{mark}</Text>
               </Box>
-              <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                <Text
-                  color={isGroup ? color : sel ? "cyan" : undefined}
-                  bold={isGroup}
-                  dimColor={!isGroup && !sel && !checked}
-                  wrap="truncate-middle"
-                >
-                  {isGroup
-                    ? `${reason} · ${checked}/${ids.length}`
-                    : row.item.label}
-                </Text>
+              <Box flexGrow={1}>
+                {item ? (
+                  <Text
+                    color={sel ? "cyan" : undefined}
+                    dimColor={!sel && !checked}
+                    wrap="truncate-middle"
+                  >
+                    {item.label}
+                  </Text>
+                ) : (
+                  <Text color={color} bold wrap="truncate-middle">
+                    {reason} · {checked}/{ids.length}
+                  </Text>
+                )}
               </Box>
             </Box>
           )
@@ -372,20 +387,33 @@ const CleanList = ({
 }
 
 // The scan is all or nothing: until it has finished there is no list to confirm.
-const CleanConfirm = ({
-  items,
-  ...rest
+const CleanScreen = ({
+  height,
+  onConfirm,
+  onCancel,
 }: {
-  items: CleanItem[] | null
   height: number
   onConfirm: (selected: CleanItem[]) => void
   onCancel: () => void
-}) =>
-  items ? (
-    <CleanList items={items} {...rest} />
-  ) : (
-    <Text dimColor> scanning…</Text>
+}) => {
+  const [items, setItems] = useState<CleanItem[]>()
+  useEffect(() => {
+    void findCleanItems().then(setItems)
+  }, [])
+
+  if (!items) return <Text dimColor> scanning…</Text>
+  return (
+    <CleanList
+      items={items}
+      height={height}
+      onConfirm={(selected) => {
+        setItems(undefined)
+        onConfirm(selected)
+      }}
+      onCancel={onCancel}
+    />
   )
+}
 
 const failedNotice = (failed: number) =>
   `${count(failed, "entry", "entries")} could not be removed`
@@ -393,27 +421,15 @@ const failedNotice = (failed: number) =>
 const CleanApp = () => {
   const { exit } = useApp()
   const { rows } = useWindowSize()
-  const [items, setItems] = useState<CleanItem[] | null>(null)
-  const [failed, setFailed] = useState<number | null>(null)
+  const [failed, setFailed] = useState<number>()
 
-  useEffect(() => {
-    findCleanItems().then(setItems)
-  }, [])
-
-  if (failed !== null)
-    return failed ? (
-      <Text color="red"> {failedNotice(failed)}</Text>
-    ) : (
-      <Text color="green"> done</Text>
-    )
-
+  if (failed) return <Text color="red"> {failedNotice(failed)}</Text>
+  if (failed === 0) return <Text color="green"> done</Text>
   return (
-    <CleanConfirm
-      items={items}
+    <CleanScreen
       height={Math.max(1, rows - CLEAN_CHROME_ROWS)}
       onConfirm={async (selected) => {
-        setItems(null)
-        setFailed(await runClean(selected, findCleanItems, removeCleanItems))
+        setFailed(await runClean(selected))
         setTimeout(exit, 300)
       }}
       onCancel={exit}
@@ -424,7 +440,8 @@ const CleanApp = () => {
 const App = () => {
   const { exit } = useApp()
   const { columns, rows } = useWindowSize()
-  const [sessions, setSessions] = useState<Session[] | null>(null)
+  const [loaded, setLoaded] = useState<Session[]>()
+  const sessions = loaded ?? []
   // The row a layer (rename, tag, move) was opened on. Pinned, so rows that
   // arrive or move underneath never redirect the action to another session.
   const [opened, setOpened] = useState<Session>()
@@ -437,13 +454,13 @@ const App = () => {
     | "tag"
     | "confirm-delete"
     | "working"
-    | "clean-confirm"
+    | "clean"
     | "preview-claude-md"
     | "move-dest"
     | "move-dest-input"
     | "move-confirm"
   >("list")
-  const [cleanItems, setCleanItems] = useState<CleanItem[] | null>(null)
+  const toList = () => setMode("list")
   const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(
     new Set(),
   )
@@ -454,26 +471,24 @@ const App = () => {
     notice?: string
     // Set once the screen has warned that a session was active moments ago.
     force?: boolean
-  } | null>(null)
+  }>({ keys: new Set() })
   const [previewContent, setPreviewContent] = useState<string[]>([])
   const [previewScroll, setPreviewScroll] = useState(0)
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set())
-  const [scrollOffset, setScrollOffset] = useState(0)
   const [codeFilter, setCodeFilter] = useState<CodeFilter>("all")
   const [wizCursor, setWizCursor] = useState(0)
   const [moveToDir, setMoveToDir] = useState("")
   const [browseDir, setBrowseDir] = useState(HOME)
-  const [moveAnalysis, setMoveAnalysis] = useState<MoveAnalysis | null>(null)
+  const [moveAnalysis, setMoveAnalysis] = useState<MoveAnalysis>()
   const analysisCount = useRef(0)
 
-  const unreadCount = sessions?.filter((s) => s.unread).length ?? 0
+  const unreadCount = sessions.filter((s) => s.unread).length
 
-  // One row to spare: Ink also clears when a frame stops filling the terminal.
-  const CHROME_ROWS = 11
   // "New chat" is followed by a blank row.
-  const listHeight = Math.max(1, rows - CHROME_ROWS - (tab === "chat" ? 1 : 0))
+  const chromeRows = LIST_CHROME_ROWS + (tab === "chat" ? 1 : 0)
+  const listHeight = Math.max(1, rows - chromeRows)
 
-  const isListActive = mode === "list" && !!sessions
+  const isListActive = mode === "list" && !!loaded
   // Several keys can arrive before the next render, so the cursor is also in a
   // ref, and a key that acts on a row is ignored while the rows are changing.
   const [cursor, setCursorState] = useState(0)
@@ -482,74 +497,70 @@ const App = () => {
   useLayoutEffect(() => {
     listChanging.current = false
   })
-  const setCursor = (next: number | ((current: number) => number)) => {
-    liveCursor.current =
-      typeof next === "function" ? next(liveCursor.current) : next
-    setCursorState(liveCursor.current)
-  }
-
-  const toTop = () => {
-    setCursor(0)
-    setScrollOffset(0)
+  const setCursor = (next: number) => {
+    liveCursor.current = next
+    setCursorState(next)
   }
 
   const filter = useFilterMode({
     isActive: isListActive,
-    onChange: toTop,
+    onChange: () => setCursor(0),
   })
   const search = filter.term ?? ""
 
   const build = (from: Session[]) =>
     buildDisplayItems(tab, from, search, openGroups, codeFilter)
   const displayItems = useMemo(
-    () => (sessions ? build(sessions) : []),
-    [sessions, tab, search, openGroups, codeFilter],
+    () => build(sessions),
+    [loaded, tab, search, openGroups, codeFilter],
+  )
+
+  // Keeps the cursor in view, and no empty rows below a list that got shorter.
+  const scroll = useRef(0)
+  scroll.current = clamp(
+    clamp(scroll.current, 0, displayItems.length - listHeight),
+    cursor - listHeight + 1,
+    cursor,
   )
 
   // ↑↓ always walk the list; j/k only when they are not letters in the term.
   useInput(
     (input, key) => {
-      const last = Math.max(0, displayItems.length - 1)
-      if (key.upArrow || (input === "k" && !filter.typing))
-        setCursor((c) => Math.max(0, c - 1))
-      if (key.downArrow || (input === "j" && !filter.typing))
-        setCursor((c) => Math.min(last, c + 1))
+      const moveBy = (delta: number) =>
+        setCursor(clamp(liveCursor.current + delta, 0, displayItems.length - 1))
+      if (key.upArrow || (input === "k" && !filter.typing)) moveBy(-1)
+      if (key.downArrow || (input === "j" && !filter.typing)) moveBy(1)
     },
     { isActive: isListActive },
   )
   const itemUnderCursor = () =>
     listChanging.current ? undefined : displayItems[liveCursor.current]
 
-  const view = useRef({ displayItems, cursor, build })
-  view.current = { displayItems, cursor, build }
-
-  const sessionsRef = useRef<Session[] | null>(null)
-  const updateSessions = (change: (current: Session[]) => Session[]) => {
-    sessionsRef.current = change(sessionsRef.current ?? [])
-    setSessions(sessionsRef.current)
-  }
+  const rendered = { displayItems, cursor, build }
+  const view = useRef(rendered)
+  view.current = rendered
 
   // New titles can add rows above the cursor. The cursor and the scroll follow
   // their row, except at the very top, where new rows should come into view.
-  const updateSessionsInPlace = (change: (current: Session[]) => Session[]) => {
+  const sessionsRef = useRef(sessions)
+  const updateSessions = (change: (current: Session[]) => Session[]) => {
+    sessionsRef.current = change(sessionsRef.current)
+    setLoaded(sessionsRef.current)
+
     const { displayItems: before, cursor: from, build } = view.current
-    updateSessions(change)
+    const after = build(sessionsRef.current)
     const key = itemKey(before[from])
-    const after = build(sessionsRef.current!)
     const to = after.findIndex((i) => itemKey(i) === key)
     if (to === from) return
     if (to === -1)
-      return setCursor((c) => Math.max(0, Math.min(after.length - 1, c)))
-    setCursor((c) => Math.max(0, c + to - from))
-    const lastOffset = Math.max(0, after.length - listHeight)
-    setScrollOffset((o) =>
-      o === 0 ? 0 : Math.max(0, Math.min(lastOffset, o + to - from)),
-    )
+      return setCursor(clamp(liveCursor.current, 0, after.length - 1))
+    setCursor(Math.max(0, liveCursor.current + to - from))
+    if (scroll.current) scroll.current = Math.max(0, scroll.current + to - from)
   }
 
   // Every session in a chat folder shares its name, pin and tag.
   const updateLike = (session: Session, change: (s: Session) => Session) =>
-    updateSessionsInPlace((current) =>
+    updateSessions((current) =>
       current.map((s) => (stateKey(s) === stateKey(session) ? change(s) : s)),
     )
 
@@ -558,7 +569,7 @@ const App = () => {
 
   const fill = () => {
     fillTimer.current = undefined
-    updateSessionsInPlace((current) =>
+    updateSessions((current) =>
       current.map((s) => {
         const meta = s.unread && knownMeta(s.unread)
         return meta ? withMeta(s, meta) : s
@@ -569,11 +580,11 @@ const App = () => {
   const reload = async () => {
     const load = ++loadCount.current
     const isStale = () => load !== loadCount.current
-    const loaded = await loadSessions()
+    const found = await loadSessions()
     if (isStale()) return
-    updateSessionsInPlace(() => loaded)
+    updateSessions(() => found)
     await readMetas(
-      loaded.flatMap((s) => s.unread ?? []),
+      found.flatMap((s) => s.unread ?? []),
       () => (fillTimer.current ??= setTimeout(fill, FILL_INTERVAL)),
       isStale,
     )
@@ -588,24 +599,24 @@ const App = () => {
   }, [])
 
   const target =
-    sessions?.find((s) => opened && sessionKey(s) === sessionKey(opened)) ??
-    opened
+    opened &&
+    (sessions.find((s) => sessionKey(s) === sessionKey(opened)) ?? opened)
   const openOn = (session: Session, next: "rename" | "tag" | "move-dest") => {
     setOpened(session)
     setMode(next)
   }
 
-  const withKeys = (keys?: ReadonlySet<string>) =>
-    keys?.size
-      ? (sessions?.filter((s) => keys.has(sessionKey(s))) ?? [])
-      : []
+  const withKeys = (keys: ReadonlySet<string>) =>
+    sessions.filter((s) => keys.has(sessionKey(s)))
   const selected = withKeys(selectedKeys)
-  const doomedSessions = withKeys(doomed?.keys)
+  const doomedSessions = withKeys(doomed.keys)
   const onlyDoomed =
-    doomedSessions.length === 1 && !doomed?.project ? doomedSessions[0] : null
+    doomedSessions.length === 1 && !doomed.project
+      ? doomedSessions[0]
+      : undefined
   const doomedId = onlyDoomed?.sessionId
   const preview = useMemo(
-    () => (doomedId ? previewDeletion(doomedId) : null),
+    () => (doomedId ? previewDeletion(doomedId) : undefined),
     [doomedId, doomed],
   )
 
@@ -625,31 +636,21 @@ const App = () => {
     }
   }, [browseDir])
 
-  // Keeps the cursor in view, and no empty rows below a list that got shorter.
-  useEffect(() => {
-    const last = Math.max(0, displayItems.length - listHeight)
-    setScrollOffset((offset) =>
-      Math.min(cursor, Math.max(cursor - listHeight + 1, Math.min(last, offset))),
-    )
-  }, [cursor, listHeight, displayItems.length])
-
   // One project is open at a time, so opening one closes the rows of another.
   const toggleGroup = (id: string) => {
     listChanging.current = true
     const others = tab === "chat" ? [...openGroups].filter((g) => g !== id) : []
     setOpenGroups(new Set(openGroups.has(id) ? others : [...others, id]))
-    if (tab === "code")
-      setCursor(
-        (c) =>
-          c -
-          displayItems.slice(0, c).filter((i) => i.kind === "session").length,
-      )
+    if (tab === "code") {
+      const above = displayItems.slice(0, liveCursor.current)
+      setCursor(above.filter((i) => i.kind === "group").length)
+    }
   }
 
   const switchTab = () => {
     listChanging.current = true
     setTab(tab === "code" ? "chat" : "code")
-    toTop()
+    setCursor(0)
     filter.clear()
     setCodeFilter("all")
     setSelectedKeys(new Set())
@@ -658,9 +659,9 @@ const App = () => {
   const toggleSelected = (keys: string[]) =>
     setSelectedKeys((selected) => toggleAll(selected, keys))
 
-  const doOpen = ({ dir, sessionId }: Session) => {
+  const launch = (next: Launch) => {
     savedTab = tab
-    pendingAction = { dir, sessionId }
+    pendingLaunch = next
     exit()
   }
 
@@ -670,15 +671,16 @@ const App = () => {
       if (filter.typing) return
       setNotice("")
       const item = itemUnderCursor()
-      const session = item?.kind === "session" ? item.session : null
-      const chat = session?.type === "chat" ? session : null
-      const project = item?.kind === "group" && tab === "code" ? item : null
+      const session = item?.kind === "session" ? item.session : undefined
+      const chat = session?.type === "chat" ? session : undefined
+      const project =
+        item?.kind === "group" && tab === "code" ? item : undefined
 
       if (key.leftArrow || key.rightArrow || key.tab) switchTab()
       if (key.return) {
         if (item?.kind === "new") setMode("new")
-        if (session) doOpen(session)
-        if (project) doOpen(project.sessions[0]!)
+        if (session) launch(session)
+        if (project) launch(project.sessions[0]!)
       }
       if (input === " ") {
         if (item?.kind === "group") toggleGroup(item.id)
@@ -695,7 +697,7 @@ const App = () => {
         else if (session) confirmDelete([session])
         else if (project)
           confirmDelete(
-            sessions!.filter((s) => s.dir === project.id),
+            sessions.filter((s) => s.dir === project.id),
             project.label,
           )
       }
@@ -718,11 +720,7 @@ const App = () => {
         setCodeFilter((f) => (f === "all" ? "named" : "all"))
         setCursor(0)
       }
-      if (input === "C") {
-        setCleanItems(null)
-        setMode("clean-confirm")
-        findCleanItems().then(setCleanItems)
-      }
+      if (input === "C") setMode("clean")
       if (input === "M" && session?.type === "code") {
         setBrowseDir(dirname(session.dir))
         setWizCursor(0)
@@ -734,33 +732,26 @@ const App = () => {
   // `esc` clears a selection first, then a kept filter, and never quits.
   useAppKeys({
     isActive: isListActive && !filter.typing,
-    onQuit: exit,
-    onBack: () => {
-      if (selected.length) setSelectedKeys(new Set())
-      else if (filter.active) filter.clear()
-      else return false
-      return true
-    },
+    onBack: () =>
+      selected.length ? setSelectedKeys(new Set()) : filter.clear(),
   })
 
   const deleteDoomed = async () => {
     setMode("working")
     // Deleting blocks everything, so the screen has to say so first.
     await sleep(50)
-    const outcomes = deleteSessions(doomedSessions, doomed?.force)
+    const outcomes = deleteSessions(doomedSessions, doomed.force)
     const kept = doomedSessions.filter((s) => outcomes.get(s) !== "done")
     // By id: a copy of the same session in another folder went with it.
     const idOf = (s: Session) => s.sessionId ?? s.dir
     const gone = new Set(
       doomedSessions.filter((s) => !kept.includes(s)).map(idOf),
     )
-    updateSessionsInPlace((current) =>
-      current.filter((s) => !gone.has(idOf(s))),
-    )
+    updateSessions((current) => current.filter((s) => !gone.has(idOf(s))))
     // Keys pressed meanwhile arrive now. A second y among them must not count as
     // the answer to a warning nobody has seen.
     await sleep(50)
-    if (!kept.length) return leaveDelete()
+    if (!kept.length) return toList()
 
     const reasons = new Set(outcomes.values())
     const deleted = doomedSessions.length - kept.length
@@ -779,16 +770,12 @@ const App = () => {
     })
     setMode("confirm-delete")
   }
-  const leaveDelete = () => {
-    setDoomed(null)
-    setMode("list")
-  }
 
   useInput(
     (input, key) => {
       // Nothing is confirmed before the screen can say what it is.
       if (input === "y" && !onlyDoomed?.unread) void deleteDoomed()
-      if (input === "n" || key.escape) leaveDelete()
+      if (input === "n" || key.escape) toList()
     },
     { isActive: mode === "confirm-delete" },
   )
@@ -798,9 +785,9 @@ const App = () => {
       if (key.upArrow) setPreviewScroll((s) => Math.max(0, s - 1))
       if (key.downArrow)
         setPreviewScroll((s) =>
-          Math.min(Math.max(0, previewContent.length - listHeight), s + 1),
+          clamp(s + 1, 0, previewContent.length - listHeight),
         )
-      if (key.escape) setMode("list")
+      if (key.escape) toList()
     },
     { isActive: mode === "preview-claude-md" },
   )
@@ -808,7 +795,7 @@ const App = () => {
   const goToMoveConfirm = (toDir: string) => {
     if (!target) return
     setMoveToDir(toDir)
-    setMoveAnalysis(null)
+    setMoveAnalysis(undefined)
     setMode("move-confirm")
     const analysis = ++analysisCount.current
     void analyzeSessionMove(target).then((result) => {
@@ -822,26 +809,30 @@ const App = () => {
     setNotice(ok ? `✓ moved to ${shortPath(moveToDir)}` : `not moved: ${error}`)
     if (ok) void reload()
     setCursor(0)
-    setMode("list")
+    toList()
   }
 
-  const hasParent = dirname(browseDir) !== browseDir
+  const parentDir = dirname(browseDir)
+  const destRows = [
+    ...(parentDir === browseDir ? [] : [PARENT]),
+    ...destBrowseFolders,
+    OTHER_PATH,
+  ]
   const browse = (dir: string) => {
     setBrowseDir(dir)
     setWizCursor(0)
   }
   useInput(
     (_, key) => {
-      const folder = destBrowseFolders[wizCursor - (hasParent ? 1 : 0)]
-      const last = destBrowseFolders.length + (hasParent ? 1 : 0)
-      const isUp = hasParent && wizCursor === 0
+      const row = destRows[wizCursor]!
       if (key.upArrow) setWizCursor((c) => Math.max(0, c - 1))
-      if (key.downArrow) setWizCursor((c) => Math.min(last, c + 1))
-      if (key.escape) setMode("list")
-      if (key.leftArrow || (key.return && isUp)) browse(dirname(browseDir))
-      else if (key.rightArrow && folder) browse(folder)
-      else if (key.return && folder) goToMoveConfirm(folder)
-      else if (key.return) setMode("move-dest-input")
+      if (key.downArrow)
+        setWizCursor((c) => Math.min(destRows.length - 1, c + 1))
+      if (key.escape) toList()
+      if (key.leftArrow || (key.return && row === PARENT)) browse(parentDir)
+      else if (key.return && row === OTHER_PATH) setMode("move-dest-input")
+      else if (key.return) goToMoveConfirm(row)
+      else if (key.rightArrow && destBrowseFolders.includes(row)) browse(row)
     },
     { isActive: mode === "move-dest" },
   )
@@ -856,30 +847,13 @@ const App = () => {
     { isActive: mode === "move-confirm" },
   )
 
-  const visibleItems =
-    mode === "list"
-      ? displayItems.slice(scrollOffset, scrollOffset + listHeight)
-      : []
-
-  const doomedVisible = doomedSessions.slice(0, Math.max(1, listHeight - 6))
-  const doomedHidden = doomedSessions.length - doomedVisible.length
-
   const renderContent = () => {
-    if (!sessions)
-      return (
-        <Box paddingX={2} gap={1}>
-          <Text dimColor>loading…</Text>
-        </Box>
-      )
-
-    if (mode === "working")
+    if (!loaded || mode === "working")
       return (
         <Box paddingX={2}>
-          <Text dimColor>working…</Text>
+          <Text dimColor>{loaded ? "working…" : "loading…"}</Text>
         </Box>
       )
-
-    const toList = () => setMode("list")
 
     if (mode === "new")
       return (
@@ -891,9 +865,7 @@ const App = () => {
             if (!name) return toList()
             const dir = join(CHATS_DIR, randomUUID())
             saveSessionLabel(dir, name)
-            savedTab = tab
-            pendingAction = { dir, name }
-            exit()
+            launch({ dir, name })
           }}
         />
       )
@@ -930,12 +902,12 @@ const App = () => {
         />
       )
 
-    if (mode === "confirm-delete" && doomed) {
+    if (mode === "confirm-delete") {
+      const visible = doomedSessions.slice(0, Math.max(1, listHeight - 6))
+      const hidden = doomedSessions.length - visible.length
       const warning = preview?.isRunning
         ? "still running, close it first"
-        : preview?.isRecent
-          ? "active moments ago, may still be open"
-          : ""
+        : preview?.isRecent && "active moments ago, may still be open"
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text wrap="truncate-end">
@@ -968,22 +940,18 @@ const App = () => {
           )}
           {!onlyDoomed && (
             <Box flexDirection="column" marginTop={1}>
-              {doomedVisible.map((s) => (
+              {visible.map((s) => (
                 <Box key={sessionKey(s)} gap={1}>
                   <Text color="gray">·</Text>
-                  <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                  <Box flexGrow={1}>
                     <Text dimColor wrap="truncate-end">
                       {labelOf(s)}
                     </Text>
                   </Box>
-                  <Box flexShrink={0} minWidth={9} justifyContent="flex-end">
-                    <Text dimColor>{s.ago}</Text>
-                  </Box>
+                  <Ago session={s} />
                 </Box>
               ))}
-              {doomedHidden > 0 && (
-                <Text dimColor> and {doomedHidden} more</Text>
-              )}
+              {hidden > 0 && <Text dimColor> and {hidden} more</Text>}
             </Box>
           )}
           <Box marginTop={1}>
@@ -993,20 +961,18 @@ const App = () => {
       )
     }
 
-    if (mode === "preview-claude-md") {
-      const visibleLines = previewContent.slice(
-        previewScroll,
-        previewScroll + listHeight,
-      )
+    if (mode === "preview-claude-md")
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text bold>CLAUDE.md</Text>
           <Box flexDirection="column" marginTop={1}>
-            {visibleLines.map((line, i) => (
-              <Text key={previewScroll + i} wrap="truncate-end">
-                {line || " "}
-              </Text>
-            ))}
+            {previewContent
+              .slice(previewScroll, previewScroll + listHeight)
+              .map((line, i) => (
+                <Text key={i} wrap="truncate-end">
+                  {line || " "}
+                </Text>
+              ))}
           </Box>
           <Box marginTop={1}>
             <Hint
@@ -1018,19 +984,10 @@ const App = () => {
           </Box>
         </Box>
       )
-    }
 
     if (mode === "move-dest" && target) {
       const sessionDirs = new Set(sessions.map((s) => s.dir))
-      const { start, items } = windowed(
-        [
-          ...(hasParent ? ["../"] : []),
-          ...destBrowseFolders,
-          "+ New folder or other path…",
-        ],
-        wizCursor,
-        listHeight,
-      )
+      const { start, items } = windowed(destRows, wizCursor, listHeight)
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text bold wrap="truncate-end">
@@ -1041,11 +998,15 @@ const App = () => {
             {items.map((row, i) => {
               const sel = start + i === wizCursor
               const isFolder = destBrowseFolders.includes(row)
-              const color = isFolder ? "white" : row === "../" ? "gray" : "cyan"
+              const color = isFolder
+                ? "white"
+                : row === PARENT
+                  ? "gray"
+                  : "cyan"
               return (
                 <Box key={row} gap={1}>
-                  <Text color={sel ? "green" : "gray"}>{sel ? "›" : " "}</Text>
-                  <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                  <Pointer sel={sel} />
+                  <Box flexGrow={1}>
                     <Text color={sel ? SEL_COLOR : color} wrap="truncate-end">
                       {isFolder ? `${kebabLabel(row)}/` : row}
                     </Text>
@@ -1109,8 +1070,8 @@ const App = () => {
             </Text>
             {refs > 0 && (
               <Text color="yellow">
-                ⚠ {refs} embedded path reference{refs === 1 ? "" : "s"} to the
-                old folder won't be rewritten
+                ⚠ {count(refs, "embedded path reference")} to the old folder
+                won't be rewritten
               </Text>
             )}
           </Box>
@@ -1121,54 +1082,45 @@ const App = () => {
       )
     }
 
-    if (mode === "clean-confirm")
+    if (mode === "clean")
       return (
-        <CleanConfirm
-          items={cleanItems}
+        <CleanScreen
           height={Math.max(1, rows - HEADER_ROWS - CLEAN_CHROME_ROWS)}
-          onConfirm={async (selected) => {
+          onConfirm={async (chosen) => {
             setMode("working")
-            const failed = await runClean(
-              selected,
-              findCleanItems,
-              removeCleanItems,
-            )
+            const failed = await runClean(chosen)
             if (failed) setNotice(failedNotice(failed))
-            setMode("list")
+            toList()
             void reload()
           }}
-          onCancel={() => setMode("list")}
+          onCancel={toList}
         />
       )
 
+    const first = scroll.current
     return (
       <>
-        {visibleItems.map((item, vi) => {
-          const i = scrollOffset + vi
-          const sel = i === cursor
-          if (item.kind === "new") {
+        {displayItems.slice(first, first + listHeight).map((item, i) => {
+          const sel = first + i === cursor
+          if (item.kind === "new")
             return (
-              <Box key="new" flexDirection="column">
-                <Box paddingX={2} gap={1}>
-                  <Text color={sel ? "green" : "gray"}>{sel ? "›" : " "}</Text>
-                  <Text color={sel ? SEL_COLOR : "white"} bold={sel}>
-                    + New chat
-                  </Text>
-                </Box>
-                <Text> </Text>
+              <Box key="new" paddingX={2} gap={1} marginBottom={1}>
+                <Pointer sel={sel} />
+                <Text color={sel ? SEL_COLOR : "white"} bold={sel}>
+                  + New chat
+                </Text>
               </Box>
             )
-          }
           if (item.kind === "group") {
             const isProject = tab === "code"
             return (
               <Box key={item.id} paddingLeft={2} gap={1}>
-                <Text color={sel ? "green" : "gray"}>{sel ? "›" : " "}</Text>
+                <Pointer sel={sel} />
                 <Text color="gray">{item.isOpen ? "-" : "+"}</Text>
                 <Text color={sel ? SEL_COLOR : isProject ? "green" : "blue"}>
                   {isProject ? ICON_CODE : "#"}
                 </Text>
-                <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                <Box flexGrow={1}>
                   <Text
                     color={sel ? SEL_COLOR : "white"}
                     bold
@@ -1176,45 +1128,38 @@ const App = () => {
                   >
                     {item.label}
                     {item.sessions.length > 1 && (
-                      <Text
-                        color={sel ? SEL_COLOR : "gray"}
-                      >{` (${item.sessions.length})`}</Text>
+                      <Text color={sel ? SEL_COLOR : "gray"}>
+                        {` (${item.sessions.length})`}
+                      </Text>
                     )}
                   </Text>
                 </Box>
-                {!item.isOpen && (
-                  <Box flexShrink={0} minWidth={9} justifyContent="flex-end">
-                    <Text dimColor>{item.sessions[0]!.ago}</Text>
-                  </Box>
-                )}
+                {!item.isOpen && <Ago session={item.sessions[0]!} />}
               </Box>
             )
           }
           const s = item.session
-          const indent = tab === "code" ? 6 : !s.pinned && s.tag ? 4 : 2
+          const isChat = s.type === "chat"
           const picked = selectedKeys.has(sessionKey(s))
-          const marker = (
-            <Text color={picked ? "yellow" : sel ? "green" : "gray"}>
-              {sel ? "›" : picked ? "✓" : s.type === "chat" ? " " : "·"}
-            </Text>
-          )
           const textColor = sel ? SEL_COLOR : picked ? "yellow" : undefined
           return (
             <Box
-              key={`${s.dir}-${s.sessionId ?? s.label}`}
-              paddingLeft={indent}
+              key={sessionKey(s)}
+              paddingLeft={!isChat ? 6 : s.tag && !s.pinned ? 4 : 2}
               gap={1}
             >
-              {marker}
-              {s.type === "chat" && (
+              <Text color={picked ? "yellow" : sel ? "green" : "gray"}>
+                {sel ? "›" : picked ? "✓" : isChat ? " " : "·"}
+              </Text>
+              {isChat && (
                 <Text color={sel ? SEL_COLOR : "magenta"}>{ICON_CHAT}</Text>
               )}
-              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+              <Box flexGrow={1}>
                 {s.unread ? (
                   <Text color={textColor} dimColor={!sel}>
                     reading…
                   </Text>
-                ) : s.type === "code" && s.title && s.prompt ? (
+                ) : !isChat && s.title && s.prompt ? (
                   <Text wrap="truncate-end">
                     <Text color={textColor ?? "cyan"} bold>
                       {s.title}
@@ -1224,7 +1169,7 @@ const App = () => {
                 ) : (
                   <Text
                     color={textColor ?? "white"}
-                    bold={s.type === "chat"}
+                    bold={isChat}
                     wrap="truncate-end"
                   >
                     {s.label}
@@ -1245,9 +1190,7 @@ const App = () => {
                   </Text>
                 </Box>
               )}
-              <Box flexShrink={0} minWidth={9} justifyContent="flex-end">
-                <Text dimColor>{s.ago}</Text>
-              </Box>
+              <Ago session={s} />
             </Box>
           )
         })}
@@ -1259,7 +1202,12 @@ const App = () => {
                 : [
                     ...contextHints(displayItems[cursor], tab, selected.length),
                     ...(tab === "code"
-                      ? [["n", codeFilter === "named" ? "all" : "named"] as HintPair]
+                      ? [
+                          [
+                            "n",
+                            codeFilter === "named" ? "all" : "named",
+                          ] as HintPair,
+                        ]
                       : []),
                     ...filter.hints,
                     ["q", "quit"],
@@ -1347,21 +1295,18 @@ const hasPrompt = async (folder: string) => {
 mkdirSync(CHATS_DIR, { recursive: true })
 
 if (process.argv[2] === "clean") {
-  const { waitUntilExit } = render(<CleanApp />, { exitOnCtrlC: true })
-  await waitUntilExit()
+  await render(<CleanApp />).waitUntilExit()
 } else {
   while (true) {
     process.stdout.write("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
-    pendingAction = null
-
-    const { waitUntilExit } = render(<App />, { exitOnCtrlC: true })
-    await waitUntilExit()
+    pendingLaunch = undefined
+    await render(<App />).waitUntilExit()
 
     process.stdout.write("\x1b[2J\x1b[H\x1b[?1049l\x1b[2J\x1b[H\x1b[?25h")
 
-    if (!pendingAction) break
+    if (!pendingLaunch) break
 
-    const { dir, sessionId, name } = pendingAction
+    const { dir, sessionId, name } = pendingLaunch
     mkdirSync(dir, { recursive: true })
     if (name) writeFileSync(join(dir, "CLAUDE.md"), `# ${name}\n`)
     const args = sessionId

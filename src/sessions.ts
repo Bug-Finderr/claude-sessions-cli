@@ -35,14 +35,14 @@ const DEFAULT_CONFIG_DIR = join(HOME, ".claude")
 // The same profile as Claude Code itself. A resumed session inherits our
 // environment, so it lands there too.
 const CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || DEFAULT_CONFIG_DIR
-const IS_DEFAULT_PROFILE = CONFIG_DIR === DEFAULT_CONFIG_DIR
 
 const CLAUDE_PROJECTS = join(CONFIG_DIR, "projects")
 // Only the default profile keeps this file outside its config dir. The
 // ~/.claude/.claude.json that also exists is an empty decoy.
-export const CLAUDE_JSON = IS_DEFAULT_PROFILE
-  ? join(HOME, ".claude.json")
-  : join(CONFIG_DIR, ".claude.json")
+export const CLAUDE_JSON = join(
+  CONFIG_DIR === DEFAULT_CONFIG_DIR ? HOME : CONFIG_DIR,
+  ".claude.json",
+)
 
 const CLAUDE_ENV = { configDir: CONFIG_DIR, claudeJsonPath: CLAUDE_JSON }
 
@@ -94,14 +94,12 @@ export const shortPath = (dir: string) => resolve(dir).replace(HOME, "~")
 
 export const kebabLabel = (dir: string) => basename(dir) || dir
 
-const humanLabel = (dir: string) => {
-  const base = kebabLabel(dir)
-  const words = base
+const humanLabel = (dir: string) =>
+  kebabLabel(dir)
     .replace(/^[._-]+/, "")
     .replace(/[-_]+/g, " ")
     .trim()
-  return (words || base).replace(/\b\w/g, (c) => c.toUpperCase())
-}
+    .replace(/\b\w/g, (c) => c.toUpperCase())
 
 const timeAgo = (mtime: number) => {
   const diff = Date.now() / 1000 - mtime
@@ -148,49 +146,34 @@ export const named = (session: Session, name: string): Session => ({
   unread: undefined,
 })
 
-const readState = <T,>(file: string, fallback: T): T =>
-  readJson(file) ?? fallback
-
 const writeState = (file: string, value: unknown) =>
   writeFileSync(file, JSON.stringify(value, null, 2))
 
-const loadSessionLabels = () =>
-  readState<Record<string, string>>(SESSION_LABELS_FILE, {})
+const loadTexts = (file: string): Record<string, string> => readJson(file) ?? {}
 
-export const saveSessionLabel = (key: string, label: string) =>
-  writeState(SESSION_LABELS_FILE, { ...loadSessionLabels(), [key]: label })
-
-export const removeSessionLabel = (key: string) => {
-  const labels = loadSessionLabels()
-  if (!(key in labels)) return
-  delete labels[key]
-  writeState(SESSION_LABELS_FILE, labels)
+// An empty text removes the entry.
+const saveText = (file: string, key: string, text: string) => {
+  const texts = loadTexts(file)
+  if (text) texts[key] = text
+  else delete texts[key]
+  writeState(file, texts)
 }
 
-const loadSessionPins = () =>
-  new Set(readState<string[]>(SESSION_PINS_FILE, []))
+export const saveSessionLabel = (key: string, label: string) =>
+  saveText(SESSION_LABELS_FILE, key, label)
+
+export const removeSessionLabel = (key: string) =>
+  saveText(SESSION_LABELS_FILE, key, "")
+
+export const saveSessionTag = (key: string, tag: string) =>
+  saveText(SESSION_TAGS_FILE, key, tag)
+
+const loadSessionPins = () => new Set<string>(readJson(SESSION_PINS_FILE))
 
 export const toggleSessionPin = (key: string) => {
   const pins = loadSessionPins()
   if (!pins.delete(key)) pins.add(key)
   writeState(SESSION_PINS_FILE, [...pins])
-}
-
-const loadSessionTags = () =>
-  readState<Record<string, string>>(SESSION_TAGS_FILE, {})
-
-export const saveSessionTag = (key: string, tag: string) => {
-  const tags = loadSessionTags()
-  if (tag) tags[key] = tag
-  else delete tags[key]
-  writeState(SESSION_TAGS_FILE, tags)
-}
-
-type History = {
-  folder: string
-  // Unknown when there is no transcript to say.
-  cwd?: string
-  transcripts: TranscriptFile[]
 }
 
 const registeredProjects = (): Record<string, any> | undefined =>
@@ -219,9 +202,9 @@ const cwdOf = async (folder: string, transcripts: TranscriptFile[]) => {
 
 // The folders on disk are the list. A worktree or the home folder has history
 // but no entry in .claude.json, and going by that file alone hides it.
-const loadHistory = async (registered: string[]): Promise<History[]> => {
+const loadHistory = async () => {
   const known = new Map<string, string>()
-  for (const cwd of registered) {
+  for (const cwd of Object.keys(registeredProjects() ?? {})) {
     const key = folderKey(historyFolder(cwd))
     if (!known.has(key) || existsSync(cwd)) known.set(key, resolve(cwd))
   }
@@ -252,9 +235,8 @@ const loadHistory = async (registered: string[]): Promise<History[]> => {
 // are complete and final at once. Titles and prompts come later, from `unread`.
 export const loadSessions = async (): Promise<Session[]> => {
   const sessions: Session[] = []
-
-  const history = await loadHistory(Object.keys(registeredProjects() ?? {}))
-  for (const { folder, cwd, transcripts } of history) {
+  for (const { folder, cwd, transcripts } of await loadHistory()) {
+    // Unknown when no transcript says.
     if (!cwd) continue
     const isChat = cwd === HOME || isManagedChatDir(cwd)
     for (const transcript of transcripts)
@@ -290,9 +272,9 @@ export const loadSessions = async (): Promise<Session[]> => {
     })
   }
 
-  const labels = loadSessionLabels()
+  const labels = loadTexts(SESSION_LABELS_FILE)
   const pins = loadSessionPins()
-  const tags = loadSessionTags()
+  const tags = loadTexts(SESSION_TAGS_FILE)
   return sessions
     .map((s) => {
       if (s.type === "chat") {
@@ -359,11 +341,11 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
   const leftIn = (folder: string) =>
     leftovers.get(folder)?.map(({ path }) => path) ?? []
 
-  const add = (id: string, reason: string, folder?: string, cwd?: string) => {
+  const add = (reason: string, folder?: string, cwd?: string) => {
     const inside = folder ? leftIn(folder) : []
     if (folder && !isSpent(folder, inside)) return
     items.push({
-      id: `${id}:${cwd ?? folder}`,
+      id: `${reason}:${cwd ?? folder}`,
       reason,
       label: shortPath(cwd ?? folder!),
       trash: folder ? [...inside, folder] : [],
@@ -376,15 +358,12 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
     const key = folderKey(historyFolder(cwd))
     const folder = folders.get(key)
     const own = owners.get(key)!.length > 1 ? undefined : folder
-    if (!existsSync(cwd)) add("ghost", "ghost (directory deleted)", own, cwd)
-    else if (
-      !hasSettings(cwd) &&
-      (!folder || isSpent(folder, leftIn(folder)))
-    )
-      add("no-history", "no history", own, cwd)
+    if (!existsSync(cwd)) add("ghost (directory deleted)", own, cwd)
+    else if (!hasSettings(cwd) && (!folder || isSpent(folder, leftIn(folder))))
+      add("no history", own, cwd)
   }
   for (const [key, folder] of folders)
-    if (!owners.has(key)) add("orphan", "orphaned history", folder)
+    if (!owners.has(key)) add("orphaned history", folder)
 
   // One row per kind, since a config dir can hold thousands of these.
   const rest = Map.groupBy([...leftovers.values()].flat(), (a) => a.store)
@@ -509,7 +488,7 @@ export const moveSession = async (
     if (!existsSync(srcPath)) return fail("source session not found")
     if (existsSync(destPath))
       return fail("a session with this id already exists at the destination")
-    const { atime, mtime } = statSync(srcPath)
+    const { atime, mtime, mtimeMs } = statSync(srcPath)
 
     const rewritten = readFileSync(srcPath, "utf8")
       .split("\n")
@@ -534,7 +513,7 @@ export const moveSession = async (
       await cp(sidecar, join(toFolder, id), { recursive: true, force: false })
     writeFileSync(destPath, rewritten)
     utimesSync(destPath, atime, mtime)
-    const isChanged = +statSync(srcPath).mtime !== +mtime
+    const isChanged = statSync(srcPath).mtimeMs !== mtimeMs
     if (isChanged || trashPaths([srcPath], CONFIG_DIR).length) {
       rmSync(destPath)
       return fail(
@@ -548,7 +527,7 @@ export const moveSession = async (
     registerProject(toDir)
     sweepEmptied([session])
     return { ok: true }
-  } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error))
+  } catch (error: any) {
+    return fail(error.message)
   }
 }

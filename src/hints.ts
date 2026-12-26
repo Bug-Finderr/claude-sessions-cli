@@ -7,8 +7,7 @@ export const HINT_GAP = 2
 const DROP_FIRST = ["↑↓", "←→", "←", "→", "a", "m", "n", "r", "t", "p", "M", "space"]
 
 const lineWidth = (pairs: HintPair[]) =>
-  pairs.reduce((sum, [key, label]) => sum + key.length + 1 + label.length, 0) +
-  HINT_GAP * Math.max(0, pairs.length - 1)
+  pairs.map((pair) => pair.join(" ")).join(" ".repeat(HINT_GAP)).length
 
 // Hints take exactly one line: a second one would make the frame taller than the
 // terminal, and Ink then clears the screen on every key.

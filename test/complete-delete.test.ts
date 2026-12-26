@@ -27,16 +27,14 @@ const C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
 const rm = (p: string) => rmSync(p, { recursive: true, force: true })
 const rmAll = (paths: string[]) => {
-  for (const p of paths) rm(p)
+  paths.forEach(rm)
   return []
 }
 
 const remove = (env: ClaudeEnv, id: string, force = false) =>
   deleteSessionData([id], env, force, rmAll).get(id)
 
-// Everything a fixture writes gets "now" as mtime, which the deleter treats
-// as a running session — backdate the whole tree so tests exercise the
-// normal cold-session path unless they explicitly touch a file.
+// The deleter treats anything just written as a session in use.
 const backdate = (p: string) => {
   const old = new Date(Date.now() - 60 * 60_000)
   for (const e of readdirSync(p, { withFileTypes: true })) {
@@ -47,8 +45,8 @@ const backdate = (p: string) => {
   utimesSync(p, old, old)
 }
 
-// Builds a fake ~/.claude with two sessions (A, B) spread across every
-// artifact location the deleter knows about, plus orphan leftovers (C).
+// A fake ~/.claude with sessions A and B in every place the deleter knows, and
+// leftovers of C.
 const makeFixture = (): ClaudeEnv => {
   const root = mkdtempSync(join(tmpdir(), "claude-fixture-"))
   after(() => rm(root))
@@ -57,17 +55,16 @@ const makeFixture = (): ClaudeEnv => {
     mkdirSync(join(dir, p, ".."), { recursive: true })
     writeFileSync(join(dir, p), content)
   }
-  const emptyDir = (p: string) => mkdirSync(join(dir, p), { recursive: true })
 
   file(`projects/proj1/${A}.jsonl`, `{"sessionId":"${A}"}\n`)
   file(`projects/proj1/${A}/subagents/agent-1.jsonl`)
   file(`projects/proj1/${B}.jsonl`, `{"sessionId":"${B}"}\n`)
-  // worktree leftover: sidecar under another project, no .jsonl next to it
+  // left by a worktree: no .jsonl next to it
   file(`projects/proj2/${A}/workflows/scripts/wf.js`)
 
   file(`file-history/${A}/0123456789abcdef@v1`, "snapshot")
   file(`tasks/${A}/.lock`)
-  emptyDir(`session-env/${A}`)
+  mkdirSync(join(dir, `session-env/${A}`), { recursive: true })
   file(`image-cache/${A}/1.png`)
   file(`debug/${A}.txt`, "log")
   file(`security/security_warnings_state_${A}.json`)
@@ -82,13 +79,12 @@ const makeFixture = (): ClaudeEnv => {
   )
   file(`jobs/bbbbbbbb/tmp/parent-transcript.jsonl`, "copy of A")
 
-  // safety net: a top-level dir this code has never heard of
+  // a store the deleter has never heard of
   file(`brand-new-store/${A}.meta`)
-  // user-made backup that merely CONTAINS the uuid — must never be touched
+  // made by the user, with the id in the name
   file(`_backups/${A}.jsonl.bak`, "user backup")
   file(`_backups/notes-about-${A}.txt`, "user notes")
 
-  // orphan leftovers for C (no transcript anywhere)
   file(`file-history/${C}/fedcba9876543210@v1`)
   file(`security/security_warnings_state_${C}.json`)
 
@@ -148,86 +144,63 @@ test("deleteSessionData removes A completely and leaves B intact", () => {
   const dir = env.configDir
   assert.equal(remove(env, A), "done")
 
-  // every A artifact is gone
-  for (const p of [
-    `projects/proj1/${A}.jsonl`,
-    `projects/proj1/${A}`,
-    `projects/proj2/${A}`,
-    `file-history/${A}`,
-    `tasks/${A}`,
-    `session-env/${A}`,
-    `image-cache/${A}`,
-    `debug/${A}.txt`,
-    `security/security_warnings_state_${A}.json`,
-    `security_warnings_state_${A}.json`,
-    `todos/${A}-agent-${A}.json`,
-    `jobs/aaaaaaaa`,
-    `jobs/bbbbbbbb/tmp/parent-transcript.jsonl`,
-    `brand-new-store/${A}.meta`,
+  assert.ok(!findArtifacts(dir).has(A))
+  for (const kept of [
+    `projects/proj1/${B}.jsonl`,
+    "jobs/bbbbbbbb/state.json",
+    `_backups/${A}.jsonl.bak`,
+    `_backups/notes-about-${A}.txt`,
   ])
-    assert.equal(existsSync(join(dir, p)), false, `should be deleted: ${p}`)
+    assert.ok(existsSync(join(dir, kept)), kept)
 
-  // B untouched — including the fork job that lost only the parent copy
-  assert.equal(existsSync(join(dir, `projects/proj1/${B}.jsonl`)), true)
-  assert.equal(existsSync(join(dir, "jobs/bbbbbbbb/state.json")), true)
-  // the user's own backups survive
-  assert.equal(existsSync(join(dir, `_backups/${A}.jsonl.bak`)), true)
-  assert.equal(existsSync(join(dir, `_backups/notes-about-${A}.txt`)), true)
-
-  const history = readFileSync(join(dir, "history.jsonl"), "utf8")
-  assert.ok(!history.includes(A))
-  assert.ok(history.includes(B))
-
-  const claudeJson = JSON.parse(readFileSync(env.claudeJsonPath, "utf8"))
-  assert.equal(claudeJson.projects["D:/proj1"].lastSessionId, undefined)
-  assert.equal(claudeJson.projects["D:/proj1"].allowedTools.length, 0)
-  assert.equal(claudeJson.projects["D:/proj2"].lastSessionId, B)
-  assert.equal(claudeJson.projects["D:/proj2"].activeWorktreeSession, undefined)
-
+  assert.equal(countPrompts(env, A), 0)
+  assert.equal(countPrompts(env, B), 1)
+  assert.deepEqual(JSON.parse(readFileSync(env.claudeJsonPath, "utf8")), {
+    projects: {
+      "D:/proj1": { allowedTools: [] },
+      "D:/proj2": { lastSessionId: B },
+    },
+  })
 })
+
+// The marker Claude Code leaves while a session runs.
+const mark = (env: ClaudeEnv, pid: number) => {
+  mkdirSync(join(env.configDir, "sessions"))
+  writeFileSync(
+    join(env.configDir, "sessions", "123.json"),
+    JSON.stringify({ pid, sessionId: A }),
+  )
+}
 
 test("a session with a live PID marker is refused, forced or not", () => {
   const env = makeFixture()
-  mkdirSync(join(env.configDir, "sessions"), { recursive: true })
-  writeFileSync(
-    join(env.configDir, "sessions", "123.json"),
-    JSON.stringify({ pid: process.pid, sessionId: A }),
-  )
+  mark(env, process.pid)
   assert.equal(remove(env, A), "running")
   assert.equal(remove(env, A, true), "running")
-  assert.equal(existsSync(join(env.configDir, `projects/proj1/${A}.jsonl`)), true)
+  assert.ok(findArtifacts(env.configDir).has(A))
 })
 
 test("a stale PID marker (dead process) does not block deletion", () => {
   const env = makeFixture()
-  const dead = spawnSync(process.execPath, ["-e", "0"]).pid
-  mkdirSync(join(env.configDir, "sessions"), { recursive: true })
-  writeFileSync(
-    join(env.configDir, "sessions", "123.json"),
-    JSON.stringify({ pid: dead, sessionId: A }),
-  )
+  mark(env, spawnSync(process.execPath, ["-e", "0"]).pid)
   assert.equal(remove(env, A), "done")
 })
 
 test("force deletes a recently-active session without a marker", () => {
   const env = makeFixture()
-  // the heuristic can't tell "running" from "exited seconds ago" — an
-  // explicit force must win
-  writeFileSync(
-    join(env.configDir, `projects/proj1/${A}.jsonl`),
-    `{"sessionId":"${A}"}\n`,
-  )
+  const transcript = join(env.configDir, `projects/proj1/${A}.jsonl`)
+  writeFileSync(transcript, "{}")
   assert.equal(remove(env, A), "recent")
-  assert.ok(existsSync(join(env.configDir, `projects/proj1/${A}.jsonl`)))
+  assert.ok(existsSync(transcript))
   assert.equal(remove(env, A, true), "done")
 })
 
 test("shared files stay untouched when artifact deletion fails", () => {
   const env = makeFixture()
-  // a remove that deletes nothing (e.g. no trash CLI installed)
+  // as when no trash command is installed
   const outcomes = deleteSessionData([A], env, false, (paths) => paths)
   assert.equal(outcomes.get(A), "failed")
-  assert.ok(readFileSync(join(env.configDir, "history.jsonl"), "utf8").includes(A))
+  assert.equal(countPrompts(env, A), 2)
   const claudeJson = JSON.parse(readFileSync(env.claudeJsonPath, "utf8"))
   assert.equal(claudeJson.projects["D:/proj1"].lastSessionId, A)
 })
@@ -244,7 +217,7 @@ test("leftovers are only those of old sessions without a transcript", () => {
 
 test("recently written artifacts are not leftovers", () => {
   const env = makeFixture()
-  // simulate a just-started session that hasn't flushed a transcript yet
+  // a session that has only just started has no transcript yet
   const fresh = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
   mkdirSync(join(env.configDir, "file-history", fresh), { recursive: true })
   writeFileSync(join(env.configDir, "file-history", fresh, "x@v1"), "snap")
@@ -258,10 +231,7 @@ test("one batch reports each session on its own", () => {
     rmAll(paths.filter((p) => p !== stuck))
     return [stuck]
   })
-  assert.deepEqual([...outcomes], [
-    [A, "done"],
-    [B, "failed"],
-  ])
+  assert.deepEqual(Object.fromEntries(outcomes), { [A]: "done", [B]: "failed" })
   assert.equal(countPrompts(env, A), 0)
   assert.equal(countPrompts(env, B), 1)
 })

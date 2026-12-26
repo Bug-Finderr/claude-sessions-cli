@@ -4,7 +4,6 @@ import {
   cleanRows,
   initialCleanState,
   moveClean,
-  runClean,
   selectedCleanItems,
   toggleAllClean,
   toggleCleanRow,
@@ -40,19 +39,4 @@ test("the cursor stays within the rows", () => {
   const state = initialCleanState(items)
   assert.equal(moveClean(state, rows, -5).cursor, 0)
   assert.equal(moveClean(state, rows, 5).cursor, 1)
-})
-
-test("removes only what was chosen and still qualifies", async () => {
-  const [chosen, revived, other] = ["a", "b", "c"].map((id) => item(id, "ghost"))
-  let removed
-  const failed = await runClean(
-    [chosen, revived],
-    async () => [other, chosen],
-    (items) => {
-      removed = ids(items)
-      return 1
-    },
-  )
-  assert.deepEqual(removed, ["a"])
-  assert.equal(failed, 1)
 })
