@@ -32,13 +32,13 @@
 [Bug-Finderr/claude-sessions-cli](https://github.com/Bug-Finderr/claude-sessions-cli) adds to [the original](https://github.com/kud/claude-sessions-cli):
 
 - **Every session**: also those that ran in a worktree or the home folder, which have no entry in `.claude.json`.
-- **Complete deletion**: the transcript and everything else Claude Code keeps for a session: subagents, checkpoints, tasks, jobs, pasted images, debug logs, prompt history. The dialog says how much before you confirm.
+- **Complete deletion**: the transcript and everything else Claude Code keeps for a session: subagents, checkpoints, tasks, jobs, pasted images, debug logs, prompt history. For a single session, the dialog says how much before you confirm.
 - **Guards**: a running session is never deleted, and one that was active in the last 15 minutes only after a second `y`. Project memory and backups beside the transcripts stay.
 - **Multi-select**: `space` selects, `a` selects everything in view, `d` deletes the selection.
 - **Leftovers**: clean mode also finds files of sessions whose transcript is gone.
 - **Windows**: recycle bin, paths and Explorer.
 
-Everything goes to the trash or recycle bin.
+Everything goes to the trash or recycle bin. Windows cannot recycle paths over 259 characters, so those are left in place and the app says so.
 
 ## Install
 

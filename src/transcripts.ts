@@ -92,7 +92,8 @@ const readPrompt = async (file: FileHandle): Promise<string> => {
 }
 
 // The last title wins and can sit anywhere, so read backwards and stop at the
-// first one found. One that Claude made up only counts when nobody chose one.
+// first one found. Claude Code keeps repeating a chosen title near the end, so one
+// that it made up counts when no chosen one is around.
 const readTitle = async (file: FileHandle, size: number): Promise<string> => {
   let generated = ""
   for (let end = size, start = 0; end > 0; end = start) {
@@ -117,8 +118,9 @@ const readTitle = async (file: FileHandle, size: number): Promise<string> => {
       if (before <= 0) break
       match = chunk.lastIndexOf(TITLE_MARKER, before - 1)
     }
+    if (generated) return generated
   }
-  return generated
+  return ""
 }
 
 export const readTranscript = async (
@@ -153,12 +155,12 @@ export const readPromptFrom = async (path: string): Promise<string> => {
   return await readPrompt(file)
 }
 
-const known = new Map<string, TranscriptMeta>()
+const known = new Map<string, TranscriptFile & { meta: TranscriptMeta }>()
 
-const versionOf = ({ path, mtime, size }: TranscriptFile) =>
-  [path, mtime, size].join()
-
-export const knownMeta = (file: TranscriptFile) => known.get(versionOf(file))
+export const knownMeta = ({ path, mtime, size }: TranscriptFile) => {
+  const entry = known.get(path)
+  return entry?.mtime === mtime && entry.size === size ? entry.meta : undefined
+}
 
 // Never rejects: an unreadable transcript simply has no title and no prompt.
 export const readMetas = async (
@@ -174,7 +176,7 @@ export const readMetas = async (
         prompt: "",
       }))
       if (isStale()) return
-      known.set(versionOf(file), meta)
+      known.set(file.path, { ...file, meta })
       onRead()
     }
   }

@@ -21,6 +21,7 @@ import {
   findArtifacts,
   findLeftovers,
   inspectArtifacts,
+  isTooLong,
   readJson,
   runningSessions,
   trashPaths,
@@ -101,6 +102,12 @@ const humanLabel = (dir: string) =>
     .trim()
     .replace(/\b\w/g, (c) => c.toUpperCase())
 
+// Shared, because making one for each session is most of the work of listing them.
+const DAY_MONTH = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "short",
+})
+
 const timeAgo = (mtime: number) => {
   const diff = Date.now() / 1000 - mtime
   const m = Math.floor(diff / 60)
@@ -111,10 +118,7 @@ const timeAgo = (mtime: number) => {
   if (h < 24) return `${h}h`
   if (d === 1) return "yesterday"
   if (d < 7) return `${d}d`
-  return new Date(mtime * 1000).toLocaleDateString("en-GB", {
-    day: "2-digit",
-    month: "short",
-  })
+  return DAY_MONTH.format(mtime * 1000)
 }
 
 const toProjectDirName = (absPath: string) =>
@@ -123,7 +127,7 @@ const toProjectDirName = (absPath: string) =>
 export const historyFolder = (cwd: string) =>
   join(CLAUDE_PROJECTS, toProjectDirName(cwd))
 
-export const withMeta = (
+const withMeta = (
   session: Session,
   { title, prompt }: TranscriptMeta,
 ): Session => ({
@@ -136,6 +140,11 @@ export const withMeta = (
   title,
   prompt,
 })
+
+export const withKnownMeta = (session: Session) => {
+  const meta = session.unread && knownMeta(session.unread)
+  return meta ? withMeta(session, meta) : session
+}
 
 // A name chosen here stands alone, without the prompt.
 export const named = (session: Session, name: string): Session => ({
@@ -154,6 +163,7 @@ const loadTexts = (file: string): Record<string, string> => readJson(file) ?? {}
 // An empty text removes the entry.
 const saveText = (file: string, key: string, text: string) => {
   const texts = loadTexts(file)
+  if (text === (texts[key] ?? "")) return
   if (text) texts[key] = text
   else delete texts[key]
   writeState(file, texts)
@@ -267,7 +277,7 @@ export const loadSessions = async (): Promise<Session[]> => {
       type: "chat",
       mtime,
       ago: timeAgo(mtime),
-      claudeProjectDir: "",
+      claudeProjectDir: historyFolder(dir),
       hasClaudeMd: existsSync(join(dir, "CLAUDE.md")),
     })
   }
@@ -283,8 +293,7 @@ export const loadSessions = async (): Promise<Session[]> => {
       }
       const label = labels[stateKey(s)]
       if (label) return named(s, label)
-      const meta = s.unread && knownMeta(s.unread)
-      return meta ? withMeta(s, meta) : s
+      return withKnownMeta(s)
     })
     .sort(
       (a, b) => b.mtime - a.mtime || sessionKey(a).localeCompare(sessionKey(b)),
@@ -308,10 +317,14 @@ const isSpent = (folder: string, leftovers: string[] = []) =>
       : entry.name.endsWith(".json")
   })
 
+// Kept nowhere else, and a missing folder can be on a drive that is not connected.
+const hasSettings = (project: any) =>
+  project.allowedTools?.length || Object.keys(project.mcpServers ?? {}).length
+
 const forgetProjects = (isGone: (path: string) => boolean) =>
   editProjects(CLAUDE_JSON, (projects) => {
     for (const path of Object.keys(projects))
-      if (isGone(path)) delete projects[path]
+      if (isGone(path) && !hasSettings(projects[path])) delete projects[path]
   })
 
 // Only what holds nothing: sessions are deleted from the list, with its guards.
@@ -320,11 +333,6 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
   const projects = registeredProjects()
   if (!projects) return []
   const registered = Object.keys(projects)
-  const hasSettings = (cwd: string) =>
-    projects[cwd].hasTrustDialogAccepted ||
-    projects[cwd].allowedTools?.length ||
-    Object.keys(projects[cwd].mcpServers ?? {}).length
-
   const items: CleanItem[] = []
   // Different paths can share one history folder (`a-b` and `a/b`). Such a folder
   // is never removed on behalf of one of them.
@@ -355,11 +363,15 @@ export const findCleanItems = async (): Promise<CleanItem[]> => {
   }
 
   for (const cwd of registered) {
+    if (hasSettings(projects[cwd])) continue
     const key = folderKey(historyFolder(cwd))
     const folder = folders.get(key)
     const own = owners.get(key)!.length > 1 ? undefined : folder
     if (!existsSync(cwd)) add("ghost (directory deleted)", own, cwd)
-    else if (!hasSettings(cwd) && (!folder || isSpent(folder, leftIn(folder))))
+    else if (
+      !projects[cwd].hasTrustDialogAccepted &&
+      (!folder || isSpent(folder, leftIn(folder)))
+    )
       add("no history", own, cwd)
   }
   for (const [key, folder] of folders)
@@ -392,12 +404,11 @@ export const removeCleanItems = (items: CleanItem[]): number => {
 const sweepEmptied = (sessions: Session[]) => {
   const emptied = sessions.filter((s) => !hasTranscripts(s.claudeProjectDir))
   const chats = emptied.filter((s) => isManagedChatDir(s.dir))
-  for (const { dir } of chats) removeSessionLabel(dir)
   const spent = emptied
-    .filter((s) => chats.includes(s) || isSpent(s.claudeProjectDir))
     .map((s) => s.claudeProjectDir)
-    .filter(Boolean)
+    .filter((folder) => isSpent(folder))
   const left = trashPaths([...new Set([...chats.map((s) => s.dir), ...spent])])
+  for (const { dir } of chats) if (!left.includes(dir)) removeSessionLabel(dir)
   // A project that still exists keeps its settings and permissions.
   const gone = emptied.map((s) => s.dir).filter((dir) => !existsSync(dir))
   if (gone.length)
@@ -419,11 +430,15 @@ export const deleteSessions = (
   targets: Session[],
   force?: boolean,
 ): Map<Session, DeleteOutcome> => {
-  const ids = targets.flatMap((s) => s.sessionId ?? [])
+  // Known before anything is gone, since the folder could not follow.
+  const stuck = targets.filter((s) => isManagedChatDir(s.dir) && isTooLong(s.dir))
+  const ids = targets.flatMap((s) => (!stuck.includes(s) && s.sessionId) || [])
   const outcomes = deleteSessionData(ids, CLAUDE_ENV, force)
-  // A chat that was never opened has a folder but no session.
-  const outcomeOf = (s: Session) =>
-    s.sessionId ? outcomes.get(s.sessionId)! : "done"
+  const outcomeOf = (s: Session) => {
+    if (stuck.includes(s)) return "too long"
+    // A chat that was never opened has a folder but no session.
+    return s.sessionId ? outcomes.get(s.sessionId)! : "done"
+  }
   const left = sweepEmptied(targets.filter((s) => outcomeOf(s) === "done"))
   return new Map(
     targets.map((s) => [s, left.includes(s.dir) ? "failed" : outcomeOf(s)]),

@@ -78,6 +78,12 @@ const makeFixture = (): ClaudeEnv => {
     JSON.stringify({ sessionId: B, forkParentSessionId: A }),
   )
   file(`jobs/bbbbbbbb/tmp/parent-transcript.jsonl`, "copy of A")
+  // began as A, and goes on as B since a /clear
+  file(
+    `jobs/dddddddd/state.json`,
+    JSON.stringify({ sessionId: A, resumeSessionId: B }),
+  )
+  file(`usage-data/session-meta/${A}.json`)
 
   // a store the deleter has never heard of
   file(`brand-new-store/${A}.meta`)
@@ -135,6 +141,7 @@ test("finds every file of a session, and none that people made", () => {
     "session-env",
     "tasks",
     "todos",
+    join("usage-data", "session-meta"),
   ])
   assert.equal(countPrompts(env, A), 2)
 })
@@ -148,6 +155,7 @@ test("deleteSessionData removes A completely and leaves B intact", () => {
   for (const kept of [
     `projects/proj1/${B}.jsonl`,
     "jobs/bbbbbbbb/state.json",
+    "jobs/dddddddd/state.json",
     `_backups/${A}.jsonl.bak`,
     `_backups/notes-about-${A}.txt`,
   ])
@@ -234,4 +242,15 @@ test("one batch reports each session on its own", () => {
   assert.deepEqual(Object.fromEntries(outcomes), { [A]: "done", [B]: "failed" })
   assert.equal(countPrompts(env, A), 0)
   assert.equal(countPrompts(env, B), 1)
+})
+
+test("prompt history goes with the transcript, even when another file stays", () => {
+  const env = makeFixture()
+  const stuck = join(env.configDir, `debug/${A}.txt`)
+  const outcomes = deleteSessionData([A], env, false, (paths) => {
+    rmAll(paths.filter((p) => p !== stuck))
+    return [stuck]
+  })
+  assert.equal(outcomes.get(A), "failed")
+  assert.equal(countPrompts(env, A), 0)
 })

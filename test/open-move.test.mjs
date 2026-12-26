@@ -98,6 +98,32 @@ test("opens the chosen chat, not the latest one in the same folder", () =>
     },
   ))
 
+test("a new chat is kept when its only prompt looks like markup", () =>
+  withApp(
+    (sandbox) =>
+      writeFileSync(
+        join(sandbox.home, "stub-bin", "claude"),
+        `#!/bin/sh
+folder="$HOME/.claude/projects/$(pwd -P | tr -c 'a-zA-Z0-9\\n' '-')"
+mkdir -p "$folder"
+printf '%s\\n' '${userLine("<div>why?</div>").trim()}' '{"type":"assistant"}' > "$folder/said.jsonl"
+printf 'claude\\t%s\\t%s\\n' "$(pwd -P)" "$*" >> "$HOME/calls.log"
+`,
+      ),
+    async (terminal, sandbox) => {
+      await terminal.waitFor((text) => text.includes("search"), "the app")
+      await terminal.press(KEY.right)
+      await terminal.press("\r")
+      await terminal.press("Fresh")
+      terminal.send("\r")
+      const [created] = await launched(terminal, sandbox)
+      await terminal.waitFor((text) => text.includes("Fresh"), "the chat")
+      await terminal.settle(600)
+      assert.deepEqual(sandbox.calls("trash"), [])
+      assert.ok(existsSync(join(created.cwd, "CLAUDE.md")))
+    },
+  ))
+
 test("leaving a new chat empty bins its folder, an existing one is kept", () =>
   withApp(
     (sandbox) => {
@@ -154,6 +180,7 @@ test("moves the selected session while titles load, then opens it there", () =>
       )
       await terminal.press("y")
       await terminal.waitFor((text) => text.includes("✓ moved"), "the move")
+      await terminal.settle()
 
       const source = join(sandbox.historyDir(shelf), "two-id.jsonl")
       assert.deepEqual(sandbox.calls("trash"), [source])

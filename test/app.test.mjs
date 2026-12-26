@@ -313,6 +313,25 @@ test("a row arriving above a scrolled list leaves the view where it was", () =>
     },
   ))
 
+test("a session started elsewhere shows up, and the cursor stays on its row", () =>
+  withApp(
+    (sandbox) => {
+      const [shelf, other] = ["shelf", "other"].map((name) =>
+        join(sandbox.home, "work", name),
+      )
+      sandbox.register(shelf)
+      sandbox.register(other)
+      sandbox.writeSession(shelf, "first", userLine("one"), DAY)
+      return other
+    },
+    async (terminal, sandbox, other) => {
+      await terminal.waitFor((text) => text.includes("shelf"), "the list")
+      sandbox.writeSession(other, "second", userLine("two"))
+      await terminal.waitFor((text) => text.includes("other"), "it", 15_000)
+      assert.match(terminal.selectedRow(), /shelf/)
+    },
+  ))
+
 test("quitting does not wait for the titles", () =>
   withApp(
     (sandbox) => {

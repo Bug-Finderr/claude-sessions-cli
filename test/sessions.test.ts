@@ -45,6 +45,8 @@ writeFileSync(
     projects: {
       [repo.replaceAll("\\", "/")]: {},
       [idle.replaceAll("\\", "/")]: {},
+      // As when its drive is not connected.
+      [join(home, "unplugged")]: { mcpServers: { db: {} } },
     },
   }),
 )
@@ -63,7 +65,7 @@ test("lists every session on disk, registered in .claude.json or not", async () 
   )
 })
 
-test("clean-up offers nothing that holds sessions or memory", async () => {
+test("clean-up offers nothing that holds sessions, memory or settings", async () => {
   const items = await findCleanItems()
   assert.deepEqual(
     items.map(({ reason, trash }) => [reason, trash]),

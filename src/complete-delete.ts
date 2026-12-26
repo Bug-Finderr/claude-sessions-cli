@@ -2,6 +2,7 @@
 import { spawnSync } from "child_process"
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,7 +17,8 @@ import { basename, dirname, join, sep } from "path"
 
 export type ClaudeEnv = { configDir: string; claudeJsonPath: string }
 export type Artifact = { path: string; store: string }
-export type DeleteOutcome = "done" | "running" | "recent" | "failed"
+export type DeleteOutcome =
+  "done" | "running" | "recent" | "failed" | "too long"
 
 const UUID = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 const UUID_RE = new RegExp(`^${UUID}$`)
@@ -85,13 +87,15 @@ export const findArtifacts = (dir: string): Map<string, Artifact[]> => {
   for (const name of list(dir, "jobs")) {
     const job = join(dir, "jobs", name)
     const state = readJson(join(job, "state.json"))
-    add(state?.sessionId, "jobs", job)
+    // After /clear the job goes on under another session.
+    add(state?.resumeSessionId ?? state?.sessionId, "jobs", job)
     // The job belongs to the fork, only the copy in it is this session's.
     const copy = join(job, "tmp", "parent-transcript.jsonl")
     if (existsSync(copy)) add(state?.forkParentSessionId, "fork", copy)
   }
 
-  for (const top of list(dir)) {
+  const insights = ["facets", "session-meta"].map((d) => join("usage-data", d))
+  for (const top of [...list(dir), ...insights]) {
     const folder = join(dir, top)
     add(ARTIFACT_RE.exec(top)?.[1], "security", folder)
     if (top === "projects" || top === "jobs" || PEOPLES_OWN.has(top)) continue
@@ -131,7 +135,7 @@ export const inspectArtifacts = (artifacts: Artifact[]) => {
   let bytes = 0
   let newest = 0
   const visit = (path: string) => {
-    const stat = statSync(path, { throwIfNoEntry: false })
+    const stat = lstatSync(path, { throwIfNoEntry: false })
     if (!stat) return
     newest = Math.max(newest, stat.mtimeMs)
     if (stat.isDirectory())
@@ -167,6 +171,26 @@ foreach ($t in ($input | ConvertFrom-Json)) {
   try { [Microsoft.VisualBasic.FileIO.FileSystem]::$delete($t, 'OnlyErrorDialogs', 'SendToRecycleBin') } catch {}
 }`
 
+// Beyond this, Windows deletes for good, without a word, and takes everything in
+// the same folder along. Such a thing is left where it is.
+const MAX_PATH = 259
+
+// Not with `recursive`, which follows links: npm makes some that lead back to the
+// folder they are in.
+const hasLongPath = (path: string): boolean => {
+  if (path.length > MAX_PATH) return true
+  try {
+    return readdirSync(path, { withFileTypes: true }).some((entry) => {
+      const inside = join(path, entry.name)
+      return entry.isDirectory() ? hasLongPath(inside) : inside.length > MAX_PATH
+    })
+  } catch {
+    return false
+  }
+}
+export const isTooLong = (path: string) =>
+  process.platform === "win32" && hasLongPath(path)
+
 const recycle = (paths: string[]) =>
   spawnSync("powershell", ["-NoProfile", "-Command", RECYCLE], {
     // Escaped, since Windows PowerShell reads stdin in the OEM code page.
@@ -175,20 +199,6 @@ const recycle = (paths: string[]) =>
       (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
     ),
   })
-
-// Beyond this, Windows deletes for good, without a word, and takes everything in
-// the same folder along.
-const MAX_PATH = 259
-
-const isTooLong = (path: string) => {
-  try {
-    return readdirSync(path, { recursive: true }).some(
-      (name) => path.length + name.length >= MAX_PATH,
-    )
-  } catch {
-    return path.length > MAX_PATH
-  }
-}
 
 // As one entry, because the recycle bin takes 30 ms for each. The end of the
 // parent's name is enough to find things, and keeps every path short.
@@ -209,7 +219,7 @@ const recycleTogether = (paths: string[], root: string) => {
       }
     } catch {}
   // Whatever could not be moved goes on its own.
-  recycle([folder, ...existing(paths)])
+  recycle([folder, ...existing(paths).filter((path) => !isTooLong(path))])
   if (!existsSync(folder)) return
   for (const [from, to] of moved.reverse()) renameSync(to, from)
   rmSync(folder, { recursive: true })
@@ -225,7 +235,7 @@ export const trashPaths = (paths: string[], root?: string): string[] => {
     for (const path of existing(found)) spawnSync("trash", [path])
   } else if (root && (found.length > 20 || found.some(isTooLong)))
     recycleTogether(found, root)
-  else recycle(found)
+  else recycle(found.filter((path) => !isTooLong(path)))
   return existing(found)
 }
 
@@ -322,13 +332,13 @@ export const deleteSessionData = (
   const pathsOf = (id: string) =>
     artifacts.get(id)?.map(({ path }) => path) ?? []
   const left = new Set(remove(doomed.flatMap(pathsOf), env.configDir))
+  const leftOf = (id: string) => pathsOf(id).filter((path) => left.has(path))
+  // A session that still has its transcript keeps its prompt history.
   const gone = doomed.filter(
-    (id) => !pathsOf(id).some((path) => left.has(path)),
+    (id) => !leftOf(id).some((path) => path.endsWith(".jsonl")),
   )
-  // Only once the files are gone: a session that is still there keeps its
-  // prompt history.
   const isForgotten = !gone.length || forgetSessions(env, gone)
   for (const id of doomed)
-    outcomes.set(id, isForgotten && gone.includes(id) ? "done" : "failed")
+    outcomes.set(id, isForgotten && !leftOf(id).length ? "done" : "failed")
   return outcomes
 }

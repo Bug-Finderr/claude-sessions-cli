@@ -49,10 +49,10 @@ import {
   shortPath,
   stateKey,
   toggleSessionPin,
-  withMeta,
+  withKnownMeta,
 } from "./sessions"
 import type { MoveAnalysis, Session } from "./sessions"
-import { knownMeta, readMetas, readPromptFrom } from "./transcripts"
+import { readMetas, readPromptFrom } from "./transcripts"
 
 const unknownFlag = process.argv.slice(2).find((arg) => arg.startsWith("-"))
 if (unknownFlag) {
@@ -70,6 +70,7 @@ const HEADER_ROWS = 8
 const LIST_CHROME_ROWS = 11
 const CLEAN_CHROME_ROWS = 7
 const FILL_INTERVAL = 80
+const REFRESH_INTERVAL = 5000
 const FOLDER_OPENER =
   process.platform === "win32"
     ? "explorer"
@@ -569,12 +570,7 @@ const App = () => {
 
   const fill = () => {
     fillTimer.current = undefined
-    updateSessions((current) =>
-      current.map((s) => {
-        const meta = s.unread && knownMeta(s.unread)
-        return meta ? withMeta(s, meta) : s
-      }),
-    )
+    updateSessions((current) => current.map(withKnownMeta))
   }
 
   const reload = async () => {
@@ -597,6 +593,22 @@ const App = () => {
       clearTimeout(fillTimer.current)
     }
   }, [])
+
+  // Picks up what other terminals start and continue. The rows change only once
+  // everything is read, and not when they changed here meanwhile.
+  const refresh = async () => {
+    const before = sessionsRef.current
+    const isStale = () => sessionsRef.current !== before
+    const found = await loadSessions()
+    await readMetas(found.flatMap((s) => s.unread ?? []), () => {}, isStale)
+    if (!isStale()) updateSessions(() => found.map(withKnownMeta))
+  }
+  const isSettled = isListActive && !unreadCount
+  useEffect(() => {
+    if (!isSettled) return
+    const timer = setInterval(() => void refresh(), REFRESH_INTERVAL)
+    return () => clearInterval(timer)
+  }, [isSettled])
 
   const target =
     opened &&
@@ -736,10 +748,14 @@ const App = () => {
       selected.length ? setSelectedKeys(new Set()) : filter.clear(),
   })
 
-  const deleteDoomed = async () => {
+  // What follows blocks everything, so the screen has to say so first.
+  const showWorking = () => {
     setMode("working")
-    // Deleting blocks everything, so the screen has to say so first.
-    await sleep(50)
+    return sleep(50)
+  }
+
+  const deleteDoomed = async () => {
+    await showWorking()
     const outcomes = deleteSessions(doomedSessions, doomed.force)
     const kept = doomedSessions.filter((s) => outcomes.get(s) !== "done")
     // By id: a copy of the same session in another folder went with it.
@@ -763,6 +779,8 @@ const App = () => {
         deleted && `${deleted} deleted, ${kept.length} kept`,
         reasons.has("running") && "still running, close it first",
         reasons.has("failed") && "some files could not be removed",
+        reasons.has("too long") &&
+          "a path in the chat folder is too long for the recycle bin, remove it by hand",
         reasons.has("recent") && "active moments ago, y again deletes anyway",
       ]
         .filter(Boolean)
@@ -804,7 +822,7 @@ const App = () => {
   }
 
   const move = async (session: Session) => {
-    setMode("working")
+    await showWorking()
     const { ok, error } = await moveSession(session, moveToDir)
     setNotice(ok ? `✓ moved to ${shortPath(moveToDir)}` : `not moved: ${error}`)
     if (ok) void reload()
@@ -903,6 +921,9 @@ const App = () => {
       )
 
     if (mode === "confirm-delete") {
+      const isLastOfChat = ({ dir }: Session) =>
+        isManagedChatDir(dir) &&
+        sessions.every((s) => s.dir !== dir || doomedSessions.includes(s))
       const visible = doomedSessions.slice(0, Math.max(1, listHeight - 6))
       const hidden = doomedSessions.length - visible.length
       const warning = preview?.isRunning
@@ -929,7 +950,7 @@ const App = () => {
             </Text>
           )}
           <Text dimColor>
-            {doomedSessions.some((s) => isManagedChatDir(s.dir))
+            {doomedSessions.some(isLastOfChat)
               ? "the chat folder goes too, with everything in it"
               : "session history only, project folders are untouched"}
           </Text>
@@ -987,7 +1008,8 @@ const App = () => {
 
     if (mode === "move-dest" && target) {
       const sessionDirs = new Set(sessions.map((s) => s.dir))
-      const { start, items } = windowed(destRows, wizCursor, listHeight)
+      const height = Math.max(1, listHeight - 3)
+      const { start, items } = windowed(destRows, wizCursor, height)
       return (
         <Box flexDirection="column" paddingX={2}>
           <Text bold wrap="truncate-end">
@@ -1087,7 +1109,7 @@ const App = () => {
         <CleanScreen
           height={Math.max(1, rows - HEADER_ROWS - CLEAN_CHROME_ROWS)}
           onConfirm={async (chosen) => {
-            setMode("working")
+            await showWorking()
             const failed = await runClean(chosen)
             if (failed) setNotice(failedNotice(failed))
             toList()
@@ -1278,12 +1300,15 @@ const App = () => {
   )
 }
 
-const hasPrompt = async (folder: string) => {
+const hasConversation = async (folder: string) => {
   if (!existsSync(folder)) return false
   for (const file of readdirSync(folder)) {
     if (!file.endsWith(".jsonl")) continue
+    const path = join(folder, file)
     try {
-      if (await readPromptFrom(join(folder, file))) return true
+      // A prompt that looks like markup is not recognized, but it has an answer.
+      if (readFileSync(path).includes('"type":"assistant"')) return true
+      if (await readPromptFrom(path)) return true
     } catch {
       // Unreadable is not empty: a wrong "no" here bins the chat folder.
       return true
@@ -1321,9 +1346,10 @@ if (process.argv[2] === "clean") {
       process.exit(1)
     }
 
-    // Only a folder made for this chat is taken back when nothing was said.
-    // Claude Code names its history after the real path.
-    if (name && !(await hasPrompt(historyFolder(realpathSync(dir))))) {
+    // Only a folder made for this chat is taken back, when nothing was said or
+    // made in it. Claude Code names its history after the real path.
+    const isBare = name && readdirSync(dir).every((f) => f === "CLAUDE.md")
+    if (isBare && !(await hasConversation(historyFolder(realpathSync(dir))))) {
       trashPaths([dir])
       removeSessionLabel(dir)
     }
