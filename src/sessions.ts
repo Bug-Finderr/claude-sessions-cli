@@ -303,8 +303,12 @@ export const loadSessions = async (): Promise<Session[]> => {
 const samePath = (a: unknown, b: string) =>
   typeof a === "string" && relative(a, b) === ""
 
-const hasTranscripts = (folder: string) =>
-  existsSync(folder) && readdirSync(folder).some((f) => f.endsWith(".jsonl"))
+const sessionsIn = (folder: string) =>
+  existsSync(folder)
+    ? readdirSync(folder)
+        .filter((name) => name.endsWith(".jsonl"))
+        .map((name) => basename(name, ".jsonl"))
+    : []
 
 // Whether nothing in it is worth keeping: no memory, downloads, backups, or files
 // of a session whose transcript is somewhere else.
@@ -402,7 +406,7 @@ export const removeCleanItems = (items: CleanItem[]): number => {
 // Clears up after sessions that were deleted or moved away. What is on disk
 // decides, since a session can have started after the list was read.
 const sweepEmptied = (sessions: Session[]) => {
-  const emptied = sessions.filter((s) => !hasTranscripts(s.claudeProjectDir))
+  const emptied = sessions.filter((s) => !sessionsIn(s.claudeProjectDir).length)
   const chats = emptied.filter((s) => isManagedChatDir(s.dir))
   const spent = emptied
     .map((s) => s.claudeProjectDir)
@@ -430,8 +434,15 @@ export const deleteSessions = (
   targets: Session[],
   force?: boolean,
 ): Map<Session, DeleteOutcome> => {
-  // Known before anything is gone, since the folder could not follow.
-  const stuck = targets.filter((s) => isManagedChatDir(s.dir) && isTooLong(s.dir))
+  // Chats whose folder should go too, but cannot. Known before anything is gone.
+  const stuck = targets.filter(
+    ({ dir, claudeProjectDir }) =>
+      isManagedChatDir(dir) &&
+      sessionsIn(claudeProjectDir).every((id) =>
+        targets.some((s) => s.sessionId === id),
+      ) &&
+      isTooLong(dir),
+  )
   const ids = targets.flatMap((s) => (!stuck.includes(s) && s.sessionId) || [])
   const outcomes = deleteSessionData(ids, CLAUDE_ENV, force)
   const outcomeOf = (s: Session) => {
